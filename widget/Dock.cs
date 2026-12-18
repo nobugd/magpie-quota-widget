@@ -708,10 +708,11 @@ partial class Widget {
     static Grid Dial(double size, double stroke, Period period, string color) {
         var dial = new Grid { Width = size, Height = size };
         bool empty = period != null && period.LeftPercent == 0;
+        bool low = color == Critical || color == Warning;
         // 低额度用中性半透明暗色衬底和亮色粗体，避免浅色桌面上出现大块红色背景。
-        if (color == Critical || color == Warning) dial.Children.Add(new Ellipse {
-            Fill = Ink("#40000000") });
-        dial.Children.Add(new Ellipse { Stroke = Ink(empty ? color : "#FFFFFF"), Opacity = empty ? .78 : .22,
+        if (low) dial.Children.Add(new Ellipse { Fill = Ink("#40000000") });
+        // 底环在低额度衬底上需要更实的白色，否则中性暗底会把整圈底纹吃掉，只剩下实心圆点。
+        dial.Children.Add(new Ellipse { Stroke = Ink(empty ? color : "#FFFFFF"), Opacity = empty ? .78 : low ? .42 : .22,
             StrokeThickness = stroke });
         if (period != null && period.LeftPercent > 0) {
             double length = Math.PI * (size-stroke) / stroke;
