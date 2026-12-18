@@ -2,6 +2,26 @@
 
 一个面向 Windows 11 的 [Magpie](https://usemagpie.ai) 社区插件：在桌面上用通透的 WPF 悬浮窗实时显示每个 Magpie 账号各额度周期的剩余比例和重置时间。
 
+## 截图
+
+截图中的账号标识、余额和额度读数已遮盖。
+
+| 展开卡片 | 侧边竖条 |
+| --- | --- |
+| ![卡片](https://raw.githubusercontent.com/nobugd/magpie-quota-widget/main/docs/screenshots/card.png) | ![侧边竖条](https://raw.githubusercontent.com/nobugd/magpie-quota-widget/main/docs/screenshots/strip-right.png) |
+
+| 钉住前的实时模糊 | 钉住后可透过窗口操作下层按钮 |
+| --- | --- |
+| ![钉住前](https://raw.githubusercontent.com/nobugd/magpie-quota-widget/main/docs/screenshots/pin-off.png) | ![钉住后](https://raw.githubusercontent.com/nobugd/magpie-quota-widget/main/docs/screenshots/pin-on.png) |
+
+**侧边竖条钉住**
+
+![侧边竖条钉住后仍可看到下层应用](https://raw.githubusercontent.com/nobugd/magpie-quota-widget/main/docs/screenshots/strip-right-pinned.png)
+
+**顶部横条钉住**
+
+![顶部横条钉住后仍可看到下层应用](https://raw.githubusercontent.com/nobugd/magpie-quota-widget/main/docs/screenshots/strip-top-pinned.png)
+
 ## 功能
 
 - 卡片、顶部/底部横条、左侧/右侧竖条和圆环四种形态；单击贴边窗口展开卡片。
