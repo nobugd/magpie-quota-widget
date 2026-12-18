@@ -659,13 +659,10 @@ partial class Widget {
         UpdateLayout();
         // 重新展开同一张卡片时尺寸可能不变，仍需恢复对应底图。
         PaintSurface((Border)Content,radius);
-        // 钉住后底图关闭实时模糊并变得更清透，为前景文字加一圈很淡的暗影，
-        // 这样浅色应用上的白色读数不会被下层按钮文字淹没，同时仍能看清并点击后面的按钮。
+        // 钉住后底图已加深但仍保持半透明，不再给正文叠加模糊阴影：
+        // 白底桌面上阴影会在白字周围形成灰黑光晕，让字体看起来发脏、发糊。
         if (Content is Border && ((Border)Content).Child != null) {
-            ((Border)Content).Child.Effect = passMenu.Checked ? new DropShadowEffect {
-                Color = Colors.Black, BlurRadius = 5, ShadowDepth = 0, Opacity = .62,
-                RenderingBias = RenderingBias.Quality
-            } : null;
+            ((Border)Content).Child.Effect = null;
         }
         AlignEdge();
         SyncPin();
@@ -678,6 +675,10 @@ partial class Widget {
     }
     const string Critical = "#FF686D";
     const string Warning = "#FFB451";
+    // 低额度数字使用更亮的红/橙色，在白底玻璃和深色背景上都能保持可读。
+    static string TextTone(string color) {
+        return color == Critical ? "#FFC7C3" : color == Warning ? "#FFD08F" : color;
+    }
     string Tone(Account a, Period w) {
         DateTimeOffset read;
         if (status.Text != "缓存读数" || !DateTimeOffset.TryParse(a.readAt, out read)
@@ -707,9 +708,9 @@ partial class Widget {
     static Grid Dial(double size, double stroke, Period period, string color) {
         var dial = new Grid { Width = size, Height = size };
         bool empty = period != null && period.LeftPercent == 0;
-        // 低额度使用深色衬底和亮色粗体，避免浅色桌面透过红色数字。
+        // 低额度用中性半透明暗色衬底和亮色粗体，避免浅色桌面上出现大块红色背景。
         if (color == Critical || color == Warning) dial.Children.Add(new Ellipse {
-            Fill = Ink(color == Critical ? "#ED48131E" : "#D93E290F") });
+            Fill = Ink("#40000000") });
         dial.Children.Add(new Ellipse { Stroke = Ink(empty ? color : "#FFFFFF"), Opacity = empty ? .78 : .22,
             StrokeThickness = stroke });
         if (period != null && period.LeftPercent > 0) {
@@ -752,7 +753,7 @@ partial class Widget {
                     Margin = new Thickness(0,side ? 7 : 3,side || (w == windows.Last() && !hasBalance) ? 0 : 4,0) };
                 string color = Tone(a,w);
                 var dial = Dial(40,3,w,color);
-                var value = Label(Percent(w),12,color == Critical ? "#FFB4B0" : color);
+                var value = Label(Percent(w),12,TextTone(color));
                 value.FontWeight = color == Critical ? FontWeights.Bold : FontWeights.SemiBold;
                 dial.Children.Add(new Viewbox { Child = value, Margin = new Thickness(5),
                     StretchDirection = StretchDirection.DownOnly });
@@ -800,7 +801,7 @@ partial class Widget {
         var text = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
         text.Children.Add(PinButton());
         var value = Label(lowest != null ? Percent(lowest.w) : funded != null ? funded.balance : "—", lowest == null ? 14 : 17,
-            color == Critical ? "#FFB4B0" : color);
+            TextTone(color));
         value.FontWeight = FontWeights.Bold;
         value.TextAlignment = TextAlignment.Center;
         text.Children.Add(value);

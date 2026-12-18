@@ -133,8 +133,8 @@ partial class Widget {
         // 未钉住的磨砂态保留较低的底色浓度，系统无法模糊时才用更实的底色保证可读性。
         bool pinned = passMenu.Checked;
         bool liveBlur = blurred && !pinned;
-        double topAlpha = pinned ? 90 : liveBlur ? 104 : 170;
-        double bottomAlpha = pinned ? 116 : liveBlur ? 134 : 200;
+        double topAlpha = pinned ? 128 : liveBlur ? 104 : 170;
+        double bottomAlpha = pinned ? 152 : liveBlur ? 134 : 200;
         for (int y = 0; y < h; y++) {
             double v = (y+.5)/h;
             double dy = Math.Min(y+.5,h-y-.5);

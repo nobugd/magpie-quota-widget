@@ -136,6 +136,9 @@ partial class Widget : Window {
         Background = Brushes.Transparent;
         FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
         UseLayoutRounding = true;
+        // 透明分层窗口无法使用 ClearType，按像素对齐字形可避免小号中文和倒计时发虚。
+        TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
+        TextOptions.SetTextRenderingMode(this, TextRenderingMode.Grayscale);
         Width = CardWidth;
         SizeToContent = SizeToContent.Height;
         var area = SystemParameters.WorkArea;
@@ -265,11 +268,13 @@ partial class Widget : Window {
             DockPanel.SetDock(reset, Dock.Right);
             line.Children.Add(reset);
             bool low = color == Critical || color == Warning;
-            var value = Label(Percent(w), 14, color == Critical ? "#FFB4B0" : color);
+            var value = Label(Percent(w), 14, TextTone(color));
             value.FontWeight = low ? FontWeights.Bold : FontWeights.SemiBold;
             value.TextAlignment = TextAlignment.Center;
+            // 低额度保留粗体和醒目文字颜色，衬底改用中性半透明暗色：
+            // 白底上不再出现大块深红/深橙底色，同时仍压得住浅色桌面、保证对比度。
             var badge = new Border { Width = 52, Margin = new Thickness(7,0,0,0), Child = value,
-                Background = low ? Ink(color == Critical ? "#E548131E" : "#D93E290F") : Brushes.Transparent,
+                Background = low ? Ink("#40000000") : Brushes.Transparent,
                 CornerRadius = new CornerRadius(8), Padding = new Thickness(0,1,0,1) };
             DockPanel.SetDock(badge, Dock.Right);
             line.Children.Add(badge);
