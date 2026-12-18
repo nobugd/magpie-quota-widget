@@ -21,6 +21,15 @@ partial class Widget : Window {
         public string provider { get; set; }
         public string readAt { get; set; }
         public Period[] windows { get; set; }
+        // 充值/余额型（kind=balance）账户的余额文本，如 "¥3.90"；这类账户通常没有额度窗口。
+        public string balance { get; set; }
+    }
+    // Magpie 托盘额度页（Allowances 标签）使用的展示顺序与隐藏设置。
+    public class MagpieSettings {
+        // 各供应商在托盘额度页的排列顺序，值为 provider id。
+        public string[] usageOrder { get; set; }
+        // 在托盘额度页隐藏的供应商 id 列表。
+        public string[] panelUsageHidden { get; set; }
     }
     public class Period {
         public string name { get; set; }
@@ -193,20 +202,33 @@ partial class Widget : Window {
             try {
                 var data = json.Deserialize<Result>(await client.GetStringAsync(Endpoint())).data;
                 if (data == null) throw new InvalidDataException("缺少额度数据");
-                cache = data.Where(a => a.windows != null && a.windows.Length > 0).ToArray();
+                cache = data.Where(HasQuota).ToArray();
             } catch (Exception) { message = "离线 · 等待重试"; }
             var settings = new Settings();
             string file = Path.Combine(state, "settings.json");
             try {
                 if (File.Exists(file)) settings = json.Deserialize<Settings>(File.ReadAllText(file)) ?? settings;
             } catch (Exception) { message = "设置读取失败"; }
+            // 读取 Magpie 自己的托盘额度页设置，让账户集合与顺序和托盘保持一致；读取失败时保持网关原顺序。
+            var panel = new MagpieSettings();
+            string panelFile = Path.Combine(home, ".config", "magpie", "settings.json");
+            try {
+                if (File.Exists(panelFile)) panel = json.Deserialize<MagpieSettings>(File.ReadAllText(panelFile)) ?? panel;
+            } catch (Exception) { }
             // 按住图钉、正在拖动或吸附滑行时保留当前控件，避免刷新打断本次手势。
             if (dragging || pressing || sliding || IsMouseCaptured || cardPin.IsPressed || previewPin.IsPressed) return;
             SetTint(settings.opacity >= .4 && settings.opacity <= 1 ? settings.opacity : 1);
-            var accounts = cache.Where(a => settings.hidden == null || !settings.hidden.Contains(a.pin)).ToArray();
+            var hiddenProviders = panel.panelUsageHidden ?? new string[0];
+            var order = panel.usageOrder ?? new string[0];
+            var accounts = cache
+                .Where(a => settings.hidden == null || !settings.hidden.Contains(a.pin))
+                .Where(a => !hiddenProviders.Contains(a.provider))
+                .Where(a => Windows(a).Length > 0 || !ZeroBalance(a.balance))
+                .OrderBy(a => OrderRank(a, order))
+                .ToArray();
             // 网关通常在多轮轮询内返回相同数据。只在可见数据、状态或倒计时变化时重排。
             string view = message + json.Serialize(accounts) + DateTime.Now.ToString("yyyyMMddHHmm") +
-                String.Join("|",accounts.SelectMany(a => a.windows.Select(w => Reset(w.resetsAt))));
+                String.Join("|",accounts.SelectMany(a => Windows(a).Select(w => Reset(w.resetsAt))));
             if (lastView == view) return;
             lastView = view;
             status.Text = message;
@@ -226,7 +248,7 @@ partial class Widget : Window {
         var name = AccountLabel(a,14);
         var group = new StackPanel();
         group.Children.Add(Line(name, Label((stale ? "旧读数  " : "") + stamp, 11, "#CCFFFFFF")));
-        foreach (var w in a.windows) {
+        foreach (var w in Windows(a)) {
             string color = Tone(a,w);
             string period = w.name == "5 hours" ? "5 小时" : w.name == "7 days" ? "7 天" : w.name == "Month" ? "月度" : w.name;
             // 周期、剩余比例与倒计时各占固定列，中间进度条自动适应可用宽度。
@@ -254,8 +276,49 @@ partial class Widget : Window {
             line.Children.Add(Meter(w,color,5));
             group.Children.Add(line);
         }
+        // 充值型账户没有周期窗口，只显示余额；有窗口的账户若也带余额，则补在窗口下方。
+        if (!String.IsNullOrWhiteSpace(a.balance)) RenderBalanceRow(group, a.balance);
         rows.Children.Add(new Border { Margin = new Thickness(0,12,0,0), Padding = new Thickness(0,10,0,0),
             BorderThickness = new Thickness(0,1,0,0), BorderBrush = Ink("#20FFFFFF"), Child = group });
+    }
+    // 以与周期行相同的左侧标签列排版余额，金额右对齐，不显示进度条和重置倒计时。
+    static void RenderBalanceRow(StackPanel group, string balance) {
+        var line = new DockPanel { Margin = new Thickness(0,8,0,0), Background = Brushes.Transparent };
+        line.ToolTip = "账户余额 " + balance;
+        ToolTipService.SetInitialShowDelay(line,300);
+        var label = Label("余额", 12, "#EBFFFFFF");
+        label.Width = 46;
+        label.ToolTip = line.ToolTip;
+        line.Children.Add(label);
+        var value = Label(balance, 14, "#F3F7FF");
+        value.FontWeight = FontWeights.SemiBold;
+        value.TextAlignment = TextAlignment.Right;
+        value.Margin = new Thickness(7,0,0,0);
+        value.ToolTip = line.ToolTip;
+        DockPanel.SetDock(value, Dock.Right);
+        line.Children.Add(value);
+        group.Children.Add(line);
+    }
+    // 额度窗口缺失时按空集合处理，余额型账户的 windows 可能为空或省略。
+    static Period[] Windows(Account a) {
+        return a.windows ?? new Period[0];
+    }
+    // 有额度窗口或余额文本的账户都纳入展示；Magpie 的充值型账户只有余额。
+    static bool HasQuota(Account a) {
+        return Windows(a).Length > 0 || !String.IsNullOrWhiteSpace(a.balance);
+    }
+    // 与 Magpie 托盘额度页一致：余额为 0 或更少的充值账户默认收在"n 项为 0"里，不直接展示。
+    static bool ZeroBalance(string balance) {
+        if (String.IsNullOrWhiteSpace(balance)) return false;
+        var m = System.Text.RegularExpressions.Regex.Match(balance, @"-?\d[\d,]*(?:\.\d+)?");
+        double value;
+        return m.Success && Double.TryParse(m.Value.Replace(",", ""), System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out value) && value <= 0;
+    }
+    // 按 Magpie 的 usageOrder 排列；未列入的供应商保持网关返回顺序排在后面。
+    static int OrderRank(Account a, string[] order) {
+        int index = Array.IndexOf(order, a.provider);
+        return index < 0 ? order.Length : index;
     }
     static string Reset(string value) {
         DateTimeOffset reset;

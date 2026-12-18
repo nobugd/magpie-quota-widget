@@ -737,16 +737,19 @@ partial class Widget {
         }
         if (visible.Length == 0) strip.Children.Add(Label(" 暂无额度", 12, "#DDFFFFFF"));
         foreach (var a in visible) {
-            var group = new StackPanel { Width = side ? 94 : 90*a.windows.Length-4 };
+            var windows = Windows(a);
+            bool hasBalance = !String.IsNullOrWhiteSpace(a.balance);
+            int slots = windows.Length + (hasBalance ? 1 : 0);
+            var group = new StackPanel { Width = side ? 94 : 90*slots-4 };
             var name = AccountLabel(a,11);
             name.ToolTip = name.Text;
             // 较长的名称连同账号尾号等比缩小，避免同一平台的不同账号无法区分。
             group.Children.Add(new Viewbox { Child = name, StretchDirection = StretchDirection.DownOnly,
                 HorizontalAlignment = HorizontalAlignment.Left });
             var periods = new StackPanel { Orientation = direction };
-            foreach (var w in a.windows) {
+            foreach (var w in windows) {
                 var cell = new StackPanel { Orientation = Orientation.Horizontal, Width = 86,
-                    Margin = new Thickness(0,side ? 7 : 3,side || w == a.windows.Last() ? 0 : 4,0) };
+                    Margin = new Thickness(0,side ? 7 : 3,side || (w == windows.Last() && !hasBalance) ? 0 : 4,0) };
                 string color = Tone(a,w);
                 var dial = Dial(40,3,w,color);
                 var value = Label(Percent(w),12,color == Critical ? "#FFB4B0" : color);
@@ -765,6 +768,20 @@ partial class Widget {
                 cell.Children.Add(info);
                 periods.Children.Add(cell);
             }
+            // 余额型账户在缩略形态中占一格，直接显示余额文本；没有百分比圆环。
+            if (hasBalance) {
+                var cell = new StackPanel { Orientation = Orientation.Horizontal, Width = 86,
+                    Margin = new Thickness(0, side ? 7 : 3, 0, 0) };
+                var info = new StackPanel { Width = 86, VerticalAlignment = VerticalAlignment.Center };
+                info.Children.Add(Label("余额", 11, "#F4F5F8"));
+                var amount = Label(a.balance, 12, "#F3F7FF");
+                amount.FontWeight = FontWeights.SemiBold;
+                info.Children.Add(amount);
+                cell.Children.Add(info);
+                cell.ToolTip = name.Text + " · 余额 " + a.balance;
+                ToolTipService.SetInitialShowDelay(cell,300);
+                periods.Children.Add(cell);
+            }
             group.Children.Add(periods);
             strip.Children.Add(new Border { Child = group, BorderBrush = Ink("#29FFFFFF"),
                 BorderThickness = side ? new Thickness(0,1,0,0) : new Thickness(1,0,0,0),
@@ -774,17 +791,20 @@ partial class Widget {
         return new Viewbox { Child = strip, StretchDirection = StretchDirection.DownOnly };
     }
     FrameworkElement Ring() {
-        var lowest = visible.SelectMany(a => a.windows.Select(w => new { a,w }))
+        var lowest = visible.SelectMany(a => Windows(a).Select(w => new { a,w }))
             .Where(item => item.w.LeftPercent.HasValue).OrderBy(item => item.w.LeftPercent).FirstOrDefault();
+        // 只显示余额型账户时没有可比较的百分比，改显示第一个可见账户的余额。
+        var funded = lowest == null ? visible.FirstOrDefault(a => !String.IsNullOrWhiteSpace(a.balance)) : null;
         string color = lowest == null ? "#C4FFFFFF" : Tone(lowest.a, lowest.w);
         var grid = Dial(96,5,lowest == null ? null : lowest.w,color);
         var text = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
         text.Children.Add(PinButton());
-        var value = Label(lowest == null ? "—" : Percent(lowest.w), 17, color == Critical ? "#FFB4B0" : color);
+        var value = Label(lowest != null ? Percent(lowest.w) : funded != null ? funded.balance : "—", lowest == null ? 14 : 17,
+            color == Critical ? "#FFB4B0" : color);
         value.FontWeight = FontWeights.Bold;
         value.TextAlignment = TextAlignment.Center;
         text.Children.Add(value);
-        string detailText = status.Text.StartsWith("离线") ? "已离线" : lowest == null ? "无读数" : ShortName(lowest.w.name) + " 剩余";
+        string detailText = status.Text.StartsWith("离线") ? "已离线" : lowest != null ? ShortName(lowest.w.name) + " 剩余" : funded != null ? "余额" : "无读数";
         var detail = Label(detailText, 10, "#EAFFFFFF");
         detail.TextAlignment = TextAlignment.Center;
         text.Children.Add(detail);
@@ -793,6 +813,8 @@ partial class Widget {
             reset.TextAlignment = TextAlignment.Center;
             text.Children.Add(reset);
             grid.ToolTip = lowest.a.name + " · " + Reset(lowest.w.resetsAt) + " · 单击展开";
+        } else if (funded != null) {
+            grid.ToolTip = (funded.name ?? funded.provider) + " · 余额 " + funded.balance + " · 单击展开";
         }
         grid.Children.Add(text);
         return grid;
