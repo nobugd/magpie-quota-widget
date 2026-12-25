@@ -126,15 +126,13 @@ partial class Widget {
         // 圆环保留正圆。其余轮廓用三次超椭圆，曲率从直边的零平滑增加，避免圆弧接缝。
         bool circle = radius == 0;
         double r = circle ? Math.Min(w,h)/2.0 : Math.Min(radius, Math.Min(w,h)/2.0);
-        // 底板使用偏冷的石墨色。旧版叠加后偏灰紫，这里压低暖色并把浓度交给纵向渐变。
-        const double bodyR = 7, bodyG = 9, bodyB = 14;
-        // 顶部薄而透，底部略厚，既保留通透感，又让小号倒计时压得住明亮桌面。
-        // 钉住后关闭实时模糊并进一步降低底色浓度，让下层应用按钮清晰透出；
-        // 未钉住的磨砂态保留较低的底色浓度，系统无法模糊时才用更实的底色保证可读性。
+        // 温润深曜石玻璃基底：略带极轻冷蓝调，在纯白窗口上压得住底色、在深色壁纸上通透不发闷。
+        const double bodyR = 11, bodyG = 14, bodyB = 22;
+        // 即使背后是纯白窗口，玻璃仍保持深烟熏通透质感，保证所有小号倒计时与低额度数字清晰锐利。
         bool pinned = passMenu.Checked;
         bool liveBlur = blurred && !pinned;
-        double topAlpha = pinned ? 128 : liveBlur ? 104 : 170;
-        double bottomAlpha = pinned ? 152 : liveBlur ? 134 : 200;
+        double topAlpha = pinned ? 142 : liveBlur ? 152 : 192;
+        double bottomAlpha = pinned ? 168 : liveBlur ? 182 : 218;
         for (int y = 0; y < h; y++) {
             double v = (y+.5)/h;
             double dy = Math.Min(y+.5,h-y-.5);
@@ -147,35 +145,40 @@ partial class Widget {
                     distance = r - (circle ? Math.Sqrt(a*a+b*b) : Math.Pow(a*a*a+b*b*b,1.0/3));
                 }
                 if (distance <= -.5) continue;
-                // 在物理像素中心计算边缘覆盖率，留出 2 像素的柔和过渡带，避免硬描边和锯齿。
-                double t = Math.Max(0,Math.Min(1,(distance+.5)/2));
+                // 物理像素中心抗锯齿平滑覆盖，消除硬锯齿。
+                double t = Math.Max(0,Math.Min(1,(distance+.5)/1.8));
                 double coverage = t*t*(3-2*t);
-                // 轮廓内缘距离（逻辑像素，负值在轮廓外）。
+                // 轮廓内缘距离（逻辑像素）。
                 double dip = distance/scale;
-                // 光从左上方照入：顶部更透、底部略沉，右侧比左侧稍暗，形成轻微体积感。
-                double light = .30*u + .70*v;
-                double body = topAlpha + (bottomAlpha-topAlpha)*Math.Pow(v,.85) + (1-light)*3;
-                // 左上斜向柔光带：像一束很淡的反光扫过玻璃，不遮住背后的内容。
-                double sheenPos = (u*.82 + v*.58 - .14)/.30;
+                // 左上主光源 + 右下微弱折射回光：模拟真实切割玻璃的光学双面高光。
+                double light = .32*u + .68*v;
+                double body = topAlpha + (bottomAlpha-topAlpha)*Math.Pow(v,.82) + (1-light)*4;
+                // 克制的左上斜向柔光带：保留玻璃通透反光，不再把纯白背景上的底板洗灰。
+                double sheenPos = (u*.78 + v*.62 - .12)/.28;
                 double sheen = Math.Exp(-sheenPos*sheenPos) * (circle ? .55 : 1.0);
-                double sheenAlpha = (liveBlur ? 14 : pinned ? 15 : 9) * sheen;
-                // 轮廓内缘高光：上缘最亮，下缘只保留一线冷光，让圆角轮廓更干净。
-                double rimPos = (dip - .85)/.78;
-                double rim = Math.Exp(-rimPos*rimPos) * (circle ? .85 : 1.0);
-                double rimAlpha = rim * (38 - 25*light);
-                // 内缘往里一圈很淡的二次高光，增加玻璃倒角的厚度，不产生白边。
-                double innerPos = (dip - 4.5)/4.2;
-                double inner = dip > 0 ? Math.Exp(-innerPos*innerPos) * (liveBlur ? 7 : pinned ? 5 : 3) : 0;
-                // 确定性的细颗粒，避免大面积透明渐变在浅色背景上出现色带；刷新时不闪动。
-                double grain = ((uint)(x*73856093) ^ (uint)(y*19349663)) % 7 * .3 - .9;
-                double alpha = body + sheenAlpha + rimAlpha + inner + grain;
+                double sheenAlpha = (liveBlur ? 13 : pinned ? 10 : 9) * sheen;
+                // 顶部极细镜面高光带。
+                double topGlow = Math.Exp(-v*v*28.0) * (liveBlur ? 7 : pinned ? 5 : 4);
+                // 轮廓 1px 光学折射高光边：左上最亮，侧边清透，右下保留一道极细腻的折射回光。
+                double rimPos = (dip - .75)/.62;
+                double rim = Math.Exp(-rimPos*rimPos) * (circle ? .92 : 1.0);
+                double bounce = Math.Pow(Math.Max(0, light - .45) / .55, 2.0);
+                double rimAlpha = rim * ((liveBlur ? 68 : pinned ? 58 : 52) * Math.Pow(1 - light, 1.15)
+                    + (liveBlur ? 16 : 12) + (liveBlur ? 22 : 14) * bounce);
+                // 二次内倒角柔和光晕。
+                double innerPos = (dip - 3.6)/3.4;
+                double inner = dip > 0 ? Math.Exp(-innerPos*innerPos) * (liveBlur ? 8 : pinned ? 5 : 4) * (1 - .55*light) : 0;
+                // 极细外缘压暗微线：在纯白窗口背景上勾勒清晰利落的玻璃轮廓。
+                double outerEdge = dip < .5 ? (1.0 - Math.Max(0, dip) / .5) * 36.0 : 0;
+                // 确定性微颗粒：消除大面积渐变色带，刷新零闪烁。
+                double grain = ((uint)(x*73856093) ^ (uint)(y*19349663)) % 7 * .28 - .84;
+                double alpha = body + sheenAlpha + topGlow + rimAlpha + inner + outerEdge + grain;
                 if (alpha <= 0) continue;
                 if (alpha > 255) alpha = 255;
-                // 直通 alpha：主体保持冷石墨色，柔光与内缘高光平滑过渡到冷白。
-                double lightAlpha = sheenAlpha + rimAlpha + inner*.5;
-                double bodyAlpha = Math.Max(1, body);
-                double cr = (bodyR*bodyAlpha + 236*lightAlpha) / (bodyAlpha + lightAlpha);
-                double cg = (bodyG*bodyAlpha + 243*lightAlpha) / (bodyAlpha + lightAlpha);
+                double lightAlpha = sheenAlpha + topGlow + rimAlpha + inner*.6;
+                double bodyAlpha = Math.Max(1, body + outerEdge);
+                double cr = (bodyR*bodyAlpha + 240*lightAlpha) / (bodyAlpha + lightAlpha);
+                double cg = (bodyG*bodyAlpha + 246*lightAlpha) / (bodyAlpha + lightAlpha);
                 double cb = (bodyB*bodyAlpha + 255*lightAlpha) / (bodyAlpha + lightAlpha);
                 int i = (y*w+x)*4;
                 pixels[i] = (byte)Math.Max(0,Math.Min(255,cb));

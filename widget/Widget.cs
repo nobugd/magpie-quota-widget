@@ -56,7 +56,11 @@ partial class Widget : Window {
         UseProxy = false, AllowAutoRedirect = false
     }) { Timeout = TimeSpan.FromSeconds(3) };
     readonly StackPanel rows = new StackPanel();
-    readonly TextBlock status = Label("正在读取…", 11, "#D9FFFFFF");
+    readonly TextBlock status = Label("正在读取…", 11, "#E8EEF8");
+    readonly System.Windows.Shapes.Ellipse statusDot = new System.Windows.Shapes.Ellipse {
+        Width = 6, Height = 6, Margin = new Thickness(0, 0, 5, 0),
+        VerticalAlignment = VerticalAlignment.Center, Fill = Ink("#30D158")
+    };
     readonly Forms.NotifyIcon tray = new Forms.NotifyIcon();
     Account[] cache = new Account[0];
     bool busy;
@@ -92,14 +96,21 @@ partial class Widget : Window {
     }
 
     void Reveal() {
+        bool wasPopover = barPopover;
+        barPopover = false;
+        popoverOwner = null;
+        UpdateCardAction();
         if (taskbarMenu.Checked) SetTaskbar(false);
         // 右键隐藏、穿透或屏幕工作区变化后，双击仍应得到可见、可交互的窗口。
         CancelSlide();
+        BeginAnimation(OpacityProperty, null);
+        Opacity = 1;
         Show();
         WindowState = WindowState.Normal;
         Topmost = true;
         if (passMenu.Checked) TogglePass();
-        AlignEdge();
+        if (!wasPopover) AlignEdge();
+        else AlignEdge();
         PlaceGlass();
         Activate();
     }
@@ -117,15 +128,82 @@ partial class Widget : Window {
         return line;
     }
 
-    const double CardWidth = 332;
-    // 卡片按剩余额度计算进度比例，按实际排版宽度绘制，避免满额溢出或零值残留亮点。
+    const double CardWidth = 340;
+    // 卡片凹槽玻璃进度条：带水平语义光泽渐变与 1px 顶部镜面高光，0% 显示左端绯红微点，与任务栏视觉语言完全统一。
+    static Brush CardBarFill(string color) {
+        Color c1, c2;
+        if (color == Critical) {
+            c1 = (Color)ColorConverter.ConvertFromString("#FF3B30");
+            c2 = (Color)ColorConverter.ConvertFromString("#FF6961");
+        } else if (color == Warning) {
+            c1 = (Color)ColorConverter.ConvertFromString("#F59E0B");
+            c2 = (Color)ColorConverter.ConvertFromString("#FBBF24");
+        } else if (color == Healthy) {
+            c1 = (Color)ColorConverter.ConvertFromString("#28C754");
+            c2 = (Color)ColorConverter.ConvertFromString("#4ADE80");
+        } else {
+            return Ink(color);
+        }
+        var b = new LinearGradientBrush(c1, c2, 0);
+        b.Freeze();
+        return b;
+    }
     static Border Meter(Period w, string color, double height) {
-        var fill = new Border { Background = Ink(color), CornerRadius = new CornerRadius(height / 2),
-            HorizontalAlignment = HorizontalAlignment.Left };
-        var bar = new Border { Height = height, CornerRadius = fill.CornerRadius,
-            VerticalAlignment = VerticalAlignment.Center, Background = Ink("#35FFFFFF"), Child = fill };
-        bar.SizeChanged += (s,e) => fill.Width = e.NewSize.Width * (w.LeftPercent ?? 0) / 100;
+        bool empty = w.LeftPercent == 0;
+        double pct = w.LeftPercent ?? 0;
+        string trackBg = color == Critical ? "#28FF453A" : color == Warning ? "#24FF9F0A" : "#1AFFFFFF";
+        var bar = new Border {
+            Height = height,
+            CornerRadius = new CornerRadius(height / 2),
+            VerticalAlignment = VerticalAlignment.Center,
+            Background = Ink(trackBg),
+            BorderBrush = Ink("#12FFFFFF"),
+            BorderThickness = new Thickness(0.5),
+            SnapsToDevicePixels = true
+        };
+        if (pct > 0) {
+            var glint = new Border {
+                Height = 1,
+                Margin = new Thickness(2, 0.5, 2, 0),
+                CornerRadius = new CornerRadius(0.5),
+                VerticalAlignment = VerticalAlignment.Top,
+                Background = Ink("#42FFFFFF")
+            };
+            var fill = new Border {
+                Background = CardBarFill(color),
+                CornerRadius = new CornerRadius(height / 2),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Child = glint
+            };
+            bar.Child = fill;
+            bar.SizeChanged += (s,e) => fill.Width = Math.Max(height, e.NewSize.Width * pct / 100.0);
+        } else if (empty) {
+            bar.Child = new Border {
+                Width = height, Height = height,
+                CornerRadius = new CornerRadius(height / 2),
+                Background = Ink(Critical),
+                HorizontalAlignment = HorizontalAlignment.Left
+            };
+        }
         return bar;
+    }
+
+    // macOS 风格细长半透明悬浮滚动条，替代厚重的默认 Win32 滚动条。
+    static Style SlimScrollBarStyle() {
+        const string xaml =
+            "<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' " +
+            "xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='{x:Type ScrollBar}'>" +
+            "<Setter Property='Width' Value='7'/><Setter Property='MinWidth' Value='7'/>" +
+            "<Setter Property='Background' Value='Transparent'/>" +
+            "<Setter Property='Template'><Setter.Value><ControlTemplate TargetType='{x:Type ScrollBar}'>" +
+            "<Grid Width='7' Background='Transparent'><Track x:Name='PART_Track' IsDirectionReversed='True'>" +
+            "<Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType='{x:Type Thumb}'>" +
+            "<Border x:Name='pill' Background='#34FFFFFF' CornerRadius='2.5' Margin='2,2,0,2'/>" +
+            "<ControlTemplate.Triggers><Trigger Property='IsMouseOver' Value='True'>" +
+            "<Setter TargetName='pill' Property='Background' Value='#60FFFFFF'/></Trigger></ControlTemplate.Triggers>" +
+            "</ControlTemplate></Thumb.Template></Thumb></Track.Thumb></Track></Grid>" +
+            "</ControlTemplate></Setter.Value></Setter></Style>";
+        return (Style)System.Windows.Markup.XamlReader.Parse(xaml);
     }
 
     Widget() {
@@ -135,7 +213,7 @@ partial class Widget : Window {
         ShowInTaskbar = ShowActivated = false;
         ResizeMode = ResizeMode.NoResize;
         Background = Brushes.Transparent;
-        FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
+        FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI");
         UseLayoutRounding = true;
         // 透明分层窗口无法使用 ClearType，按像素对齐字形可避免小号中文和倒计时发虚。
         TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
@@ -146,14 +224,30 @@ partial class Widget : Window {
         Left = area.Right - Width - 20;
         Top = area.Top + 24;
         var panel = new StackPanel();
-        var title = Label("剩余额度", 17, "#FFFFFF");
-        title.FontWeight = FontWeights.Bold;
+        var title = Label("剩余额度", 16, "#FFFFFF");
+        title.FontWeight = FontWeights.SemiBold;
         cardPin = PinButton();
-        cardPin.Margin = new Thickness(9,0,0,0);
-        panel.Children.Add(Line(Line(title, status), cardPin));
-        panel.Children.Add(new ScrollViewer { Content = rows, MaxHeight = area.Height * .72,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
-        card = Surface(panel, 38, new Thickness(21, 17, 21, 20));
+        cardPin.Margin = new Thickness(8,0,0,0);
+        detachBtn = DetachButton();
+        detachBtn.Margin = new Thickness(8,0,0,0);
+        detachBtn.Visibility = Visibility.Collapsed;
+        var actionHost = new Grid();
+        actionHost.Children.Add(cardPin);
+        actionHost.Children.Add(detachBtn);
+        var statusRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        statusRow.Children.Add(statusDot);
+        statusRow.Children.Add(status);
+        var head = Line(Line(title, statusRow), actionHost);
+        head.Margin = new Thickness(3, 0, 1, 6);
+        panel.Children.Add(head);
+        var scroller = new ScrollViewer {
+            Content = rows, MaxHeight = area.Height * .72,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+        };
+        scroller.Resources.Add(typeof(System.Windows.Controls.Primitives.ScrollBar), SlimScrollBarStyle());
+        panel.Children.Add(scroller);
+        // 外框超椭圆半径 30 + 内边距 15 + 嵌套子卡圆角 14，达成同心圆角几何比例。
+        card = Surface(panel, 30, new Thickness(15, 15, 15, 15));
         SourceInitialized += (s,e) => EnableGlass();
         InitDock();
         // 从自身的图标资源读取小猫，独立复制 EXE 时托盘也能显示相同图标。
@@ -165,11 +259,14 @@ partial class Widget : Window {
         tray.ContextMenu.Popup += (s,e) => visibilityMenu.Text = taskbarMenu.Checked
             ? (barHidden ? "显示任务栏额度条" : "隐藏任务栏额度条") : (IsVisible ? "隐藏悬浮窗" : "显示悬浮窗");
         tray.ContextMenu.MenuItems.Add(taskbarMenu);
+        tray.ContextMenu.MenuItems.Add(allScreensMenu);
+        tray.ContextMenu.MenuItems.Add(barStyleMenu);
         tray.ContextMenu.MenuItems.Add(topMenu);
         topMenu.Click += (s,e) => { Topmost = !Topmost; PlaceGlass(); };
         tray.ContextMenu.MenuItems.Add("退出悬浮窗", (s,e) => Close());
         tray.ContextMenu.MenuItems.Add(1, passMenu);
-        tray.ContextMenu.MenuItems.Add(2, ringMenu);
+        tray.ContextMenu.MenuItems.Add(2, peekMenu);
+        tray.ContextMenu.MenuItems.Add(3, ringMenu);
         tray.Visible = true;
         MouseRightButtonUp += OpenWidgetMenu;
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
@@ -223,7 +320,7 @@ partial class Widget : Window {
                 if (File.Exists(panelFile)) panel = json.Deserialize<MagpieSettings>(File.ReadAllText(panelFile)) ?? panel;
             } catch (Exception) { }
             // 按住图钉、正在拖动或吸附滑行时保留当前控件，避免刷新打断本次手势。
-            if (dragging || pressing || sliding || IsMouseCaptured || cardPin.IsPressed || previewPin.IsPressed) return;
+            if (dragging || pressing || sliding || IsMouseCaptured || cardPin.IsPressed || previewPin.IsPressed || AnyBarDragging()) return;
             SetTint(settings.opacity >= .4 && settings.opacity <= 1 ? settings.opacity : 1);
             var hiddenProviders = panel.panelUsageHidden ?? new string[0];
             var order = panel.usageOrder ?? new string[0];
@@ -239,8 +336,9 @@ partial class Widget : Window {
             if (lastView == view) return;
             lastView = view;
             status.Text = message;
+            statusDot.Fill = Ink(message.StartsWith("离线") ? Warning : Healthy);
             visible = accounts;
-            RenderBar();
+            RenderBars();
             rows.Children.Clear();
             foreach (var a in visible) RenderAccount(a);
             if (rows.Children.Count == 0) rows.Children.Add(Label("暂无可显示的额度窗口", 13, "#D9FFFFFF"));
@@ -248,65 +346,119 @@ partial class Widget : Window {
         } finally { busy = false; }
     }
 
+    static Brush GlassPodRim() {
+        var g = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
+        g.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#26FFFFFF"), 0.0));
+        g.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#0CFFFFFF"), 0.55));
+        g.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#08FFFFFF"), 1.0));
+        g.Freeze();
+        return g;
+    }
+
+    static Brush GlassPodFill() {
+        var g = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
+        // 在深烟熏玻璃上用微暗内衬而非泛白底色，在纯白窗口背景下对比度更高且层次依然通透。
+        g.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#22070A12"), 0.0));
+        g.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#30070A12"), 1.0));
+        g.Freeze();
+        return g;
+    }
+
     void RenderAccount(Account a) {
         DateTimeOffset read;
         bool known = DateTimeOffset.TryParse(a.readAt, out read);
         bool stale = !known || DateTimeOffset.Now - read > TimeSpan.FromMinutes(30);
         string stamp = known ? read.LocalDateTime.ToString(read.LocalDateTime.Date == DateTime.Today ? "HH:mm" : "MM-dd HH:mm") : "时间未知";
-        var name = AccountLabel(a,14);
+
+        var nameRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var titleText = Label(a.name ?? a.provider, 13.5, "#FFFFFF");
+        titleText.FontWeight = FontWeights.SemiBold;
+        nameRow.Children.Add(titleText);
+        string suffix = a.pin != null && a.pin.Length >= 4 ? a.pin.Substring(a.pin.Length - 4) : "";
+        if (suffix.Length > 0) {
+            var tag = new Border {
+                Background = Ink("#1CFFFFFF"),
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(5, 1, 5, 1),
+                Margin = new Thickness(6, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = Label(suffix, 10, "#E4EBF6")
+            };
+            nameRow.Children.Add(tag);
+        }
+
         var group = new StackPanel();
-        group.Children.Add(Line(name, Label((stale ? "旧读数  " : "") + stamp, 11, "#CCFFFFFF")));
+        var stampLabel = Label((stale ? "旧读数 · " : "") + stamp, 10.8, stale ? "#FFD166" : "#DEE6F2");
+        System.Windows.Documents.Typography.SetNumeralAlignment(stampLabel, FontNumeralAlignment.Tabular);
+        group.Children.Add(Line(nameRow, stampLabel));
         foreach (var w in Windows(a)) {
             string color = Tone(a,w);
             string period = w.name == "5 hours" ? "5 小时" : w.name == "7 days" ? "7 天" : w.name == "Month" ? "月度" : w.name;
-            // 周期、剩余比例与倒计时各占固定列，中间进度条自动适应可用宽度。
-            var line = new DockPanel { Margin = new Thickness(0,8,0,0), Background = Brushes.Transparent };
+            var line = new DockPanel { Margin = new Thickness(0, 8, 0, 0), Background = Brushes.Transparent };
             line.ToolTip = period + " · 剩余 " + Percent(w) + "\n重置时间  " + ResetAt(w.resetsAt);
             ToolTipService.SetInitialShowDelay(line,300);
-            var label = Label(period, 12, "#EBFFFFFF");
-            label.Width = 46;
+            var label = Label(period, 11.8, "#F2F6FC");
+            label.Width = 42;
             label.ToolTip = line.ToolTip;
             line.Children.Add(label);
-            var reset = Label(Reset(w.resetsAt), 11, "#DBFFFFFF");
-            reset.Width = 119;
+            var reset = Label(Reset(w.resetsAt), 11, "#E4EBF5");
+            reset.Width = 104;
             reset.TextAlignment = TextAlignment.Right;
+            System.Windows.Documents.Typography.SetNumeralAlignment(reset, FontNumeralAlignment.Tabular);
             DockPanel.SetDock(reset, Dock.Right);
             line.Children.Add(reset);
             bool low = color == Critical || color == Warning;
-            var value = Label(Percent(w), 14, TextTone(color));
-            value.FontWeight = low ? FontWeights.Bold : FontWeights.SemiBold;
+            var value = Label(Percent(w), 13.2, TextTone(color));
+            value.FontWeight = FontWeights.Bold;
             value.TextAlignment = TextAlignment.Center;
-            // 低额度保留粗体和醒目文字颜色，衬底改用中性半透明暗色：
-            // 白底上不再出现大块深红/深橙底色，同时仍压得住浅色桌面、保证对比度。
-            var badge = new Border { Width = 52, Margin = new Thickness(7,0,0,0), Child = value,
-                Background = low ? Ink("#40000000") : Brushes.Transparent,
-                CornerRadius = new CornerRadius(8), Padding = new Thickness(0,1,0,1) };
+            System.Windows.Documents.Typography.SetNumeralAlignment(value, FontNumeralAlignment.Tabular);
+            var badge = new Border {
+                Width = 48, Margin = new Thickness(7, 0, 0, 0), Child = value,
+                Background = low ? Ink("#52080A12") : Brushes.Transparent,
+                BorderBrush = color == Critical ? Ink("#75FF5E57") : color == Warning ? Ink("#75FFB340") : Brushes.Transparent,
+                BorderThickness = new Thickness(low ? 0.9 : 0),
+                CornerRadius = new CornerRadius(7), Padding = new Thickness(0, 1, 0, 1)
+            };
             DockPanel.SetDock(badge, Dock.Right);
             line.Children.Add(badge);
-            line.Children.Add(Meter(w,color,5));
+            line.Children.Add(Meter(w, color, 6));
             group.Children.Add(line);
         }
         // 充值型账户没有周期窗口，只显示余额；有窗口的账户若也带余额，则补在窗口下方。
         if (!String.IsNullOrWhiteSpace(a.balance)) RenderBalanceRow(group, a.balance);
-        rows.Children.Add(new Border { Margin = new Thickness(0,12,0,0), Padding = new Thickness(0,10,0,0),
-            BorderThickness = new Thickness(0,1,0,0), BorderBrush = Ink("#20FFFFFF"), Child = group });
+        // 嵌套微磨砂子卡片（Glass-on-Glass），呈现 Apple Control Center 的清晰分组与通透层次。
+        rows.Children.Add(new Border {
+            Margin = new Thickness(0, 8, 0, 0),
+            Padding = new Thickness(12, 10, 12, 11),
+            CornerRadius = new CornerRadius(14),
+            Background = GlassPodFill(),
+            BorderBrush = GlassPodRim(),
+            BorderThickness = new Thickness(1),
+            SnapsToDevicePixels = true,
+            Child = group
+        });
     }
-    // 以与周期行相同的左侧标签列排版余额，金额右对齐，不显示进度条和重置倒计时。
+    // 以与周期行相同的左侧标签列排版余额，金额右对齐，搭配翡翠微点保持视觉统一。
     static void RenderBalanceRow(StackPanel group, string balance) {
-        var line = new DockPanel { Margin = new Thickness(0,8,0,0), Background = Brushes.Transparent };
+        var line = new DockPanel { Margin = new Thickness(0, 8, 0, 0), Background = Brushes.Transparent };
         line.ToolTip = "账户余额 " + balance;
-        ToolTipService.SetInitialShowDelay(line,300);
-        var label = Label("余额", 12, "#EBFFFFFF");
-        label.Width = 46;
+        ToolTipService.SetInitialShowDelay(line, 300);
+        var label = Label("余额", 11.8, "#F2F6FC");
+        label.Width = 42;
         label.ToolTip = line.ToolTip;
         line.Children.Add(label);
-        var value = Label(balance, 14, "#F3F7FF");
+        var right = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        right.Children.Add(new System.Windows.Shapes.Ellipse {
+            Width = 6, Height = 6, Fill = Ink(Healthy), Margin = new Thickness(0, 0, 6, 0),
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        var value = Label(balance, 13.5, "#FFFFFF");
         value.FontWeight = FontWeights.SemiBold;
-        value.TextAlignment = TextAlignment.Right;
-        value.Margin = new Thickness(7,0,0,0);
         value.ToolTip = line.ToolTip;
-        DockPanel.SetDock(value, Dock.Right);
-        line.Children.Add(value);
+        System.Windows.Documents.Typography.SetNumeralAlignment(value, FontNumeralAlignment.Tabular);
+        right.Children.Add(value);
+        DockPanel.SetDock(right, Dock.Right);
+        line.Children.Add(right);
         group.Children.Add(line);
     }
     // 额度窗口缺失时按空集合处理，余额型账户的 windows 可能为空或省略。

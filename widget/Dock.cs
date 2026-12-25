@@ -16,13 +16,19 @@ partial class Widget {
     public class Position {
         public string edge { get; set; }
         public bool ring { get; set; }
+        public bool? peekFade { get; set; }
         public bool taskbar { get; set; }
         public double? taskbarX { get; set; }
+        public bool? taskbarAll { get; set; }
+        public string taskbarStyle { get; set; }
+        public string taskbarScreen { get; set; }
+        public System.Collections.Generic.Dictionary<string, double> taskbarSlots { get; set; }
         public double x { get; set; }
         public double y { get; set; }
     }
     readonly string positionFile = System.IO.Path.Combine(state, "position.json");
     readonly Forms.MenuItem passMenu = new Forms.MenuItem("钉住置顶并穿透");
+    readonly Forms.MenuItem peekMenu = new Forms.MenuItem("钉住时鼠标靠近渐隐") { Checked = true };
     readonly Forms.MenuItem topMenu = new Forms.MenuItem("切换置顶");
     Button cardPin, previewPin;
     Window pinTarget;
@@ -34,10 +40,15 @@ partial class Widget {
     bool pressing;   // 已按下但尚未超过拖动阈值，松手仍按单击处理
     bool sliding;    // 松手吸附或方向键贴边时的缓动动画
     Point pressCursor, pressPoint;
+    Point lastDragCursor;
+    DateTime lastDragTime;
+    double dragSpeed; // 拖动瞬时平滑速度（DIP/ms），用于区分跨屏快划与交界处慢贴边
     double pressLeft, pressTop;
     double rawLeft, rawTop; // 未叠加磁吸位移的窗口坐标，用于松手时判断目标边
-    // 36 个逻辑像素内进入磁吸区，松手即吸附。较旧版 24 像素更早给出手感预判。
+    // 外缘 36px 磁吸；多屏公共边慢速靠近 22px 也可柔和吸附，快速划过则零阻力直通跨屏。
     const double SnapZone = 36;
+    const double SharedSnapZone = 22;
+    const double SharedFastSpeed = 0.58;
     const double SlideMs = 210;
     // 拖拽时在目标边缘显示的落点轮廓（独立透明置顶窗，完全穿透鼠标）。
     Window snapHint;
@@ -78,15 +89,24 @@ partial class Widget {
                 if (p != null && new[] {"", "Top", "Bottom", "Left", "Right"}.Contains(p.edge)) {
                     edge = p.edge;
                     restoreBar = p.taskbar;
+                    taskbarAllScreens = p.taskbarAll ?? false;
+                    taskbarLinear = p.taskbarStyle != "ring";
+                    taskbarScreen = p.taskbarScreen;
+                    barSlotsPref = p.taskbarSlots != null
+                        ? new System.Collections.Generic.Dictionary<string, double>(p.taskbarSlots)
+                        : new System.Collections.Generic.Dictionary<string, double>();
                     barPreference = p.taskbarX;
                     ringMenu.Checked = p.ring;
+                    peekMenu.Checked = p.peekFade ?? true;
                     Left = p.x;
                     Top = p.y;
                 }
             }
         } catch (Exception) { status.Text = "位置读取失败"; }
         InitTaskbar(restoreBar);
-        peekTimer.Tick += (s,e) => UpdatePeek();
+        Deactivated += (s,e) => {
+            if (barPopover && !dragging) ClosePopover();
+        };
         LocationChanged += (s,e) => SyncPin();
         IsVisibleChanged += (s,e) => {
             SyncPeek();
@@ -99,7 +119,7 @@ partial class Widget {
             }
         };
         Closed += (s,e) => {
-            peekTimer.Stop();
+            StopPeek();
             CancelSlide();
             if (snapHint != null) {
                 snapHint.BeginAnimation(Window.OpacityProperty, null);
@@ -109,6 +129,11 @@ partial class Widget {
         };
         // 托盘、快捷键和图钉共用同一开关，避免状态不一致。
         passMenu.Click += (s,e) => TogglePass();
+        peekMenu.Click += (s,e) => {
+            peekMenu.Checked = !peekMenu.Checked;
+            SyncPeek();
+            SavePosition(Left, Top);
+        };
         ringMenu.Click += (s,e) => {
             ringMenu.Checked = !ringMenu.Checked;
             DockAt(edge);
@@ -127,6 +152,9 @@ partial class Widget {
             var source = PresentationSource.FromVisual(this);
             pressCursor = source == null ? new Point(Left + pressPoint.X, Top + pressPoint.Y)
                 : source.CompositionTarget.TransformFromDevice.Transform(PointToScreen(pressPoint));
+            lastDragCursor = pressCursor;
+            lastDragTime = DateTime.UtcNow;
+            dragSpeed = 0;
             pressLeft = Left;
             pressTop = Top;
             CaptureMouse();
@@ -141,6 +169,7 @@ partial class Widget {
                     Math.Abs(dy) < SystemParameters.MinimumVerticalDragDistance) return;
                 pressing = false;
                 dragging = true;
+                if (barPopover) DetachFromPopover();
                 Cursor = Cursors.SizeAll;
                 ApplyTint();
             }
@@ -160,6 +189,10 @@ partial class Widget {
         // 获取焦点后可用方向键精确选择边缘，避免靠近角落时选错方向。
         PreviewKeyDown += (s,e) => {
             if (e.IsRepeat || (passMenu.Checked && e.Key != Key.P) || pressing || dragging) return;
+            if (barPopover) {
+                if (e.Key == Key.Escape) { ClosePopover(); e.Handled = true; }
+                return;
+            }
             if (e.Key == Key.Escape) DockAt("", true);
             else if (e.Key == Key.Left || e.Key == Key.Right || e.Key == Key.Up || e.Key == Key.Down)
                 DockAt(e.Key == Key.Up ? "Top" : e.Key == Key.Down ? "Bottom" : e.Key.ToString(), true);
@@ -264,16 +297,18 @@ partial class Widget {
     }
 
     // 计算窗口外沿到指针所在显示器工作区四边的距离。越过边缘也算贴边，角落取最靠近的有效边。
-    // allowShared=false 用于拖动吸附；显式贴边命令仍允许贴到两块屏幕的公共边。
+    // 外缘使用 SnapZone(36)；多屏共享边在慢速靠近时允许在 sharedZone(22) 内贴边，快速跨屏时传 0 避免阻挡。
     string SnapEdge(double left, double top, double width, double height, Point pointer,
-        out double distance, out Rect work, out IntPtr monitor, bool allowShared) {
+        out double distance, out Rect work, out IntPtr monitor, bool allowShared, double sharedZone, out bool isShared) {
         monitor = MonitorAt(pointer);
         work = WorkArea(monitor);
         double[] values = { top - work.Top, work.Bottom - top - height, left - work.Left, work.Right - left - width };
         string[] names = { "Top", "Bottom", "Left", "Right" };
         bool[] used = new bool[4];
         string pick = "";
+        isShared = false;
         double nearest = Math.Max(0, values.Min());
+        double maxOvershoot = -Math.Min(width, height) * 0.48;
         for (int n = 0; n < 4; n++) {
             int idx = -1;
             double min = double.MaxValue;
@@ -281,17 +316,23 @@ partial class Widget {
                 if (!used[i] && values[i] < min) { min = values[i]; idx = i; }
             }
             used[idx] = true;
-            if (min <= SnapZone && (allowShared || !SharedEdge(monitor, names[idx]))) {
-                pick = names[idx]; nearest = Math.Max(0, min); break;
+            bool shared = SharedEdge(monitor, names[idx]);
+            double limit = shared ? (allowShared ? SnapZone : sharedZone) : SnapZone;
+            if (limit <= 0) continue;
+            if (min <= limit && (!shared || allowShared || min >= maxOvershoot)) {
+                pick = names[idx];
+                isShared = shared;
+                nearest = Math.Max(0, min);
+                break;
             }
         }
         distance = nearest;
         return pick;
     }
     string NearestEdge() {
-        double distance; Rect work; IntPtr monitor;
+        double distance; Rect work; IntPtr monitor; bool isShared;
         Point center = new Point(Left + ActualWidth / 2, Top + ActualHeight / 2);
-        string name = SnapEdge(Left, Top, ActualWidth, ActualHeight, center, out distance, out work, out monitor, true);
+        string name = SnapEdge(Left, Top, ActualWidth, ActualHeight, center, out distance, out work, out monitor, true, SnapZone, out isShared);
         return name;
     }
 
@@ -302,18 +343,35 @@ partial class Widget {
 
     // 拖动一帧：窗口跟随指针并限制在所有显示器工作区的并集内，靠近有效边缘时施加平滑的磁吸拉力。
     void DragAt(Point cursor) {
+        var now = DateTime.UtcNow;
+        double dt = (now - lastDragTime).TotalMilliseconds;
+        if (dt >= 4) {
+            double dist = Math.Sqrt(Math.Pow(cursor.X - lastDragCursor.X, 2) + Math.Pow(cursor.Y - lastDragCursor.Y, 2));
+            double inst = dist / dt;
+            dragSpeed = dragSpeed * 0.65 + inst * 0.35;
+            lastDragCursor = cursor;
+            lastDragTime = now;
+        }
         double w = ActualWidth, h = ActualHeight;
         var all = UnionWorkArea();
         rawLeft = Clamp(pressLeft + (cursor.X - pressCursor.X), all.Left, all.Right - w);
         rawTop = Clamp(pressTop + (cursor.Y - pressCursor.Y), all.Top, all.Bottom - h);
-        string target; double distance; Rect work; IntPtr monitor;
-        target = SnapEdge(rawLeft, rawTop, w, h, cursor, out distance, out work, out monitor, false);
+        // 拖到任意显示器的任务栏上时，直接预览任务栏落点轮廓，不再提示桌面底边吸附。
+        if (PreviewTaskbarDrop()) {
+            SetPosition(rawLeft, rawTop);
+            return;
+        }
+        string target; double distance; Rect work; IntPtr monitor; bool isShared;
+        double sharedZone = dragSpeed <= SharedFastSpeed ? SharedSnapZone : 0;
+        target = SnapEdge(rawLeft, rawTop, w, h, cursor, out distance, out work, out monitor, false, sharedZone, out isShared);
         // 越靠近边缘拉力越强，接近边缘时再自然减弱到 0（贴上去时不被拉过头）。
-        // 曲线在磁吸区边界连续为 0，进入/离开区域没有跳变。
+        // 共享边采用更轻柔的微弱引力，仅提供贴合手感、绝不阻拦跨屏拖动。
+        double zone = isShared ? SharedSnapZone : SnapZone;
         double pull = 0;
-        if (target != "" && distance < SnapZone) {
-            double p = 1 - distance / SnapZone;
-            pull = distance * .5 * p * p * (3 - 2 * p);
+        if (target != "" && distance < zone) {
+            double p = 1 - distance / zone;
+            double strength = isShared ? .22 : .50;
+            pull = distance * strength * p * p * (3 - 2 * p);
         }
         double left = rawLeft, top = rawTop;
         if (target == "Top") top -= pull;
@@ -335,10 +393,11 @@ partial class Widget {
         HideSnapHint(true);
         if (!wasDragging) return;
         if (DropOnTaskbar()) return;
-        // 松手后按未叠加磁吸的原始位置判定：仍在磁吸区内就吸附，否则保持落点。
-        string target; double distance; Rect work; IntPtr monitor;
-        target = SnapEdge(rawLeft, rawTop, ActualWidth, ActualHeight, CursorInDip(), out distance, out work, out monitor, false);
-        DockAt(target, true);
+        // 松手后按未叠加磁吸的原始位置判定：仍在有效磁吸区内就吸附到对应显示器的对应边缘。
+        string target; double distance; Rect work; IntPtr monitor; bool isShared;
+        double sharedZone = dragSpeed <= SharedFastSpeed + 0.12 ? SharedSnapZone : 0;
+        target = SnapEdge(rawLeft, rawTop, ActualWidth, ActualHeight, CursorInDip(), out distance, out work, out monitor, false, sharedZone, out isShared);
+        DockAt(target, true, monitor);
     }
     void AbortDrag() {
         pressing = false;
@@ -349,21 +408,21 @@ partial class Widget {
         HideSnapHint(true);
     }
 
-    // 拖拽时只预览落点的形状和位置，不改变真实窗口尺寸，松手后再切换形态并滑入。
+    // 拖拽时只预览落点的形状和位置：采用 macOS Sequoia 风格通透银白玻璃落点轮廓。
     void EnsureSnapHint() {
         if (snapHint != null) return;
-        var rim = new LinearGradientBrush(Color.FromArgb(235,255,255,255), Color.FromArgb(150,155,194,255), 50);
+        var rim = new LinearGradientBrush(Color.FromArgb(225,255,255,255), Color.FromArgb(105,215,230,255), 90);
         rim.Freeze();
-        var fill = new SolidColorBrush(Color.FromArgb(18,150,190,255));
+        var fill = new SolidColorBrush(Color.FromArgb(30,240,246,255));
         fill.Freeze();
-        var glow = new DropShadowEffect { Color = Color.FromRgb(123,176,255), BlurRadius = 26, ShadowDepth = 0, Opacity = .85 };
+        var glow = new DropShadowEffect { Color = Color.FromRgb(200,222,255), BlurRadius = 18, ShadowDepth = 0, Opacity = .5 };
         glow.Freeze();
         snapOutline = new Border {
-            Background = fill, BorderBrush = rim, BorderThickness = new Thickness(1.4),
+            Background = fill, BorderBrush = rim, BorderThickness = new Thickness(1.3),
             Effect = glow, Visibility = Visibility.Collapsed
         };
         snapRing = new Ellipse {
-            Fill = fill, Stroke = rim, StrokeThickness = 1.4,
+            Fill = fill, Stroke = rim, StrokeThickness = 1.3,
             Effect = glow, Visibility = Visibility.Collapsed
         };
         snapHost = new Grid();
@@ -386,12 +445,12 @@ partial class Widget {
     void DockMetrics(string next, Rect area, out double w, out double h, out double radius, out bool ring) {
         bool side = next == "Left" || next == "Right";
         ring = side && ringMenu.Checked;
-        if (ring) { w = 112; h = 112; radius = 0; return; }
-        radius = 25;
+        if (ring) { w = 114; h = 114; radius = 0; return; }
+        radius = 24;
         var preview = Strip(side);
         preview.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-        var pad = side ? new Thickness(11,11,11,14) : new Thickness(14,7,14,8);
-        w = side ? 116 : Math.Min(area.Width, Math.Ceiling(preview.DesiredSize.Width) + pad.Left + pad.Right);
+        var pad = side ? new Thickness(10,10,10,12) : new Thickness(13,8,13,8);
+        w = side ? 124 : Math.Min(area.Width, Math.Ceiling(preview.DesiredSize.Width) + pad.Left + pad.Right);
         h = Math.Min(area.Height, Math.Ceiling(preview.DesiredSize.Height) + pad.Top + pad.Bottom);
     }
 
@@ -529,9 +588,15 @@ partial class Widget {
         };
         if (!unlock) previewPin = button;
         button.Click += (s,e) => TogglePass();
-        button.MouseEnter += (s,e) => AnimatePin(button,1.09);
-        button.MouseLeave += (s,e) => AnimatePin(button,1);
-        button.PreviewMouseLeftButtonDown += (s,e) => AnimatePin(button,.9);
+        button.MouseEnter += (s,e) => {
+            AnimatePin(button, 1.07);
+            ((Border)button.Content).Background = Ink("#1EFFFFFF");
+        };
+        button.MouseLeave += (s,e) => {
+            AnimatePin(button, 1);
+            ((Border)button.Content).Background = Brushes.Transparent;
+        };
+        button.PreviewMouseLeftButtonDown += (s,e) => AnimatePin(button,.92);
         button.PreviewMouseLeftButtonUp += (s,e) => AnimatePin(button,1);
         PaintPin(button);
         return button;
@@ -564,35 +629,113 @@ partial class Widget {
             RenderTransformOrigin = new Point(.5,.5), RenderTransform = new ScaleTransform() };
     }
 
-    // 穿透窗口收不到 MouseMove。仅在钉住且可见时读取系统指针，不安装全局钩子。
-    readonly System.Windows.Threading.DispatcherTimer peekTimer = new System.Windows.Threading.DispatcherTimer {
-        Interval = TimeSpan.FromMilliseconds(25)
-    };
-    const double PeekRadius = 92;
-    readonly RadialGradientBrush peek = new RadialGradientBrush {
-        MappingMode = BrushMappingMode.Absolute, RadiusX = PeekRadius, RadiusY = PeekRadius,
-        GradientStops = {
-            new GradientStop(Colors.Transparent, 0), new GradientStop(Colors.Transparent, .32),
-            new GradientStop(Color.FromArgb(64,0,0,0), .58), new GradientStop(Colors.Black, 1)
+    // 钉住穿透态下的柔和呼吸式渐隐：基于显示器 VSync 渲染循环平滑追随指针，
+    // 采用 7 段类高斯柔和羽化梯度与渐入渐出强度插值，彻底告别生硬挖洞与瞬切闪烁。
+    const double PeekRadius = 118;
+    bool peekHooked;
+    double peekStrength;
+    Point peekPos;
+    bool peekHasPos;
+    TimeSpan peekLastTick = TimeSpan.MinValue;
+    static readonly double[] peekOffsets = { 0.0, 0.22, 0.42, 0.60, 0.76, 0.90, 1.0 };
+    static readonly double[] peekWeights = { 0.93, 0.86, 0.66, 0.40, 0.18, 0.05, 0.0 };
+    readonly GradientStop[] peekStops = new GradientStop[7];
+    RadialGradientBrush peekBrush;
+
+    void EnsurePeekBrush() {
+        if (peekBrush != null) return;
+        peekBrush = new RadialGradientBrush {
+            MappingMode = BrushMappingMode.Absolute,
+            RadiusX = PeekRadius, RadiusY = PeekRadius
+        };
+        for (int i = 0; i < peekOffsets.Length; i++) {
+            peekStops[i] = new GradientStop(Colors.Black, peekOffsets[i]);
+            peekBrush.GradientStops.Add(peekStops[i]);
         }
-    };
-    void SyncPeek() {
-        peekTimer.IsEnabled = passMenu.Checked && IsVisible;
-        if (peekTimer.IsEnabled) UpdatePeek();
-        else ((Border)Content).OpacityMask = null;
     }
-    void UpdatePeek() {
-        var surface = (Border)Content;
-        CursorPoint cursor;
-        if (!GetCursorPos(out cursor) || PresentationSource.FromVisual(surface) == null) return;
-        var p = surface.PointFromScreen(new Point(cursor.X,cursor.Y));
-        if (p.X < -PeekRadius || p.X > surface.ActualWidth + PeekRadius ||
-            p.Y < -PeekRadius || p.Y > surface.ActualHeight + PeekRadius) {
-            if (surface.OpacityMask != null) surface.OpacityMask = null;
+
+    void SyncPeek() {
+        bool wantHook = passMenu.Checked && IsVisible && (peekMenu.Checked || peekStrength > 0.002);
+        if (wantHook && !peekHooked) {
+            EnsurePeekBrush();
+            peekHooked = true;
+            peekLastTick = TimeSpan.MinValue;
+            CompositionTarget.Rendering += PeekFrame;
+        } else if (!wantHook) {
+            StopPeek();
+        }
+    }
+
+    void StopPeek() {
+        if (peekHooked) {
+            peekHooked = false;
+            CompositionTarget.Rendering -= PeekFrame;
+        }
+        peekStrength = 0;
+        peekHasPos = false;
+        peekLastTick = TimeSpan.MinValue;
+        var surface = Content as Border;
+        if (surface != null && surface.OpacityMask != null) surface.OpacityMask = null;
+    }
+
+    void PeekFrame(object sender, EventArgs e) {
+        var surface = Content as Border;
+        if (!passMenu.Checked || !IsVisible || surface == null || PresentationSource.FromVisual(surface) == null) {
+            StopPeek();
             return;
         }
-        if (peek.Center != p) peek.Center = peek.GradientOrigin = p;
-        if (surface.OpacityMask != peek) surface.OpacityMask = peek;
+        var args = e as RenderingEventArgs;
+        double dt = 16.0;
+        if (args != null) {
+            if (peekLastTick != TimeSpan.MinValue)
+                dt = Clamp((args.RenderingTime - peekLastTick).TotalMilliseconds, 1.0, 64.0);
+            peekLastTick = args.RenderingTime;
+        }
+        CursorPoint cursor;
+        bool active = false;
+        Point targetPos = peekPos;
+        if (peekMenu.Checked && GetCursorPos(out cursor)) {
+            targetPos = surface.PointFromScreen(new Point(cursor.X, cursor.Y));
+            // 计算指针到卡片矩形边界的距离，越靠近渐隐越自然，远离则丝滑回显。
+            double dx = targetPos.X < 0 ? -targetPos.X : (targetPos.X > surface.ActualWidth ? targetPos.X - surface.ActualWidth : 0);
+            double dy = targetPos.Y < 0 ? -targetPos.Y : (targetPos.Y > surface.ActualHeight ? targetPos.Y - surface.ActualHeight : 0);
+            double edgeDist = Math.Sqrt(dx * dx + dy * dy);
+            active = edgeDist < PeekRadius * 0.92;
+        }
+        double targetStrength = active ? 1.0 : 0.0;
+        if (active) {
+            if (!peekHasPos) {
+                peekPos = targetPos;
+                peekHasPos = true;
+            } else {
+                // 柔和惯性追随指针，避免快速移动时透明区域生硬跳变。
+                double follow = 1.0 - Math.Exp(-dt / 34.0);
+                peekPos = new Point(
+                    peekPos.X + (targetPos.X - peekPos.X) * follow,
+                    peekPos.Y + (targetPos.Y - peekPos.Y) * follow);
+            }
+        }
+        // 进入响应灵敏（~95ms 时间常数），离开恢复更从容柔和（~155ms 时间常数）。
+        double tau = active ? 95.0 : 155.0;
+        double step = 1.0 - Math.Exp(-dt / tau);
+        peekStrength += (targetStrength - peekStrength) * step;
+
+        if (!active && peekStrength < 0.004) {
+            peekStrength = 0;
+            peekHasPos = false;
+            if (surface.OpacityMask != null) surface.OpacityMask = null;
+            if (!peekMenu.Checked) StopPeek();
+            return;
+        }
+
+        EnsurePeekBrush();
+        for (int i = 0; i < peekStops.Length; i++) {
+            byte a = (byte)Math.Round(255.0 * (1.0 - peekWeights[i] * peekStrength));
+            var c = Color.FromArgb(a, 0, 0, 0);
+            if (peekStops[i].Color != c) peekStops[i].Color = c;
+        }
+        if (peekBrush.Center != peekPos) peekBrush.Center = peekBrush.GradientOrigin = peekPos;
+        if (surface.OpacityMask != peekBrush) surface.OpacityMask = peekBrush;
     }
 
     // 图钉使用独立的从属窗口，不受局部透明蒙版影响。
@@ -638,7 +781,7 @@ partial class Widget {
         UpdateView();
     }
 
-    void DockAt(string next, bool animate = false) {
+    void DockAt(string next, bool animate = false, IntPtr? targetMonitor = null) {
         CancelSlide();
         HideSnapHint(true);
         hintKey = "";
@@ -655,7 +798,7 @@ partial class Widget {
         }
         Left = cx - Width/2;
         Top = cy - ActualHeight/2;
-        AlignEdge();
+        AlignEdge(targetMonitor);
         double toL = Left, toT = Top;
         if (animate && SystemParameters.ClientAreaAnimation && (Math.Abs(toL - fromL) > .5 || Math.Abs(toT - fromT) > .5)) {
             SetPosition(fromL, fromT);
@@ -666,26 +809,32 @@ partial class Widget {
     void SavePosition(double toL, double toT) {
         try {
             Directory.CreateDirectory(state);
-            File.WriteAllText(positionFile, json.Serialize(new Position { edge = edge, ring = ringMenu.Checked,
-                taskbar = taskbarMenu.Checked, taskbarX = barPreference, x = toL, y = toT }));
+            File.WriteAllText(positionFile, json.Serialize(new Position {
+                edge = edge, ring = ringMenu.Checked, peekFade = peekMenu.Checked,
+                taskbar = taskbarMenu.Checked, taskbarX = barPreference,
+                taskbarAll = taskbarAllScreens, taskbarStyle = taskbarLinear ? "bar" : "ring",
+                taskbarScreen = taskbarScreen,
+                taskbarSlots = barSlotsPref.Count > 0 ? barSlotsPref : null,
+                x = toL, y = toT
+            }));
         } catch (Exception) { tray.ShowBalloonTip(2500, "额度悬浮窗", "位置保存失败，请检查状态目录权限", Forms.ToolTipIcon.Warning); }
     }
-    void AlignEdge() {
-        // 按窗口中心所在显示器对齐，落在不同屏幕上的窗口各自贴着本屏的工作区边缘。
-        var a = WorkArea(MonitorForWindow());
+    void AlignEdge(IntPtr? targetMonitor = null) {
+        // 按目标显示器或窗口中心所在显示器对齐，多屏公共边贴合时稳稳落在目标屏一侧。
+        var a = WorkArea(targetMonitor ?? MonitorForWindow());
         double right = a.Right - Width, bottom = a.Bottom - ActualHeight;
         Left = edge == "Left" ? a.Left : edge == "Right" ? right : Math.Max(a.Left, Math.Min(right, Left));
         Top = edge == "Top" ? a.Top : edge == "Bottom" ? bottom : Math.Max(a.Top, Math.Min(bottom, Top));
     }
     void UpdateView() {
         if (dragging) return;
-        bool side = edge == "Left" || edge == "Right";
+        bool side = !barPopover && (edge == "Left" || edge == "Right");
         bool ring = side && ringMenu.Checked;
-        string mode = edge == "" ? "卡片" : ring ? "圆环" : side ? "竖条" : "横条";
+        string mode = barPopover ? "任务栏详情" : edge == "" ? "卡片" : ring ? "圆环" : side ? "竖条" : "横条";
         Title = "Magpie 额度悬浮窗 · " + mode + " · " + visible.Length + " 组 · " + status.Text
             + (passMenu.Checked ? " · 穿透" : "");
-        double radius = edge == "" ? 38 : ring ? 0 : 25;
-        if (edge == "") {
+        double radius = (barPopover || edge == "") ? 30 : ring ? 0 : 24;
+        if (barPopover || edge == "") {
             Width = CardWidth;
             Content = card;
         } else {
@@ -693,9 +842,9 @@ partial class Widget {
             var preview = ring ? Ring() : Strip(side);
             // 由实际周期个数决定横条长度，竖条则沿高度排列，始终给任务栏留下空间。
             preview.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
-            Width = ring ? 112 : side ? 116 : Math.Min(area.Width, Math.Ceiling(preview.DesiredSize.Width)+28);
+            Width = ring ? 114 : side ? 124 : Math.Min(area.Width, Math.Ceiling(preview.DesiredSize.Width)+26);
             var frame = Surface(preview, radius, ring ? new Thickness(8) :
-                side ? new Thickness(11,11,11,14) : new Thickness(14,7,14,8));
+                side ? new Thickness(10,10,10,12) : new Thickness(13,8,13,8));
             frame.MaxHeight = area.Height;
             frame.ToolTip = status.Text + " · 单击展开，拖动换边";
             Content = frame;
@@ -708,7 +857,8 @@ partial class Widget {
         if (Content is Border && ((Border)Content).Child != null) {
             ((Border)Content).Child.Effect = null;
         }
-        AlignEdge();
+        if (barPopover) PositionPopover();
+        else AlignEdge();
         SyncPin();
         SyncPeek();
     }
@@ -718,18 +868,19 @@ partial class Widget {
     static string Percent(Period w) {
         return w.LeftPercent.HasValue ? w.LeftPercent.Value.ToString("0.#") + "%" : "—";
     }
-    const string Critical = "#FF686D";
-    const string Warning = "#FFB451";
-    // 低额度数字使用更亮的红/橙色，在白底玻璃和深色背景上都能保持可读。
+    const string Healthy = "#30D158";
+    const string Warning = "#FF9F0A";
+    const string Critical = "#FF453A";
+    // 在纯白窗口背后的半透明深玻璃上仍保证高对比度：低额度数字使用明亮高可视色阶。
     static string TextTone(string color) {
-        return color == Critical ? "#FFC7C3" : color == Warning ? "#FFD08F" : color;
+        return color == Critical ? "#FF9B96" : color == Warning ? "#FFD37A" : color == Healthy ? "#FFFFFF" : "#E8EEF8";
     }
     string Tone(Account a, Period w) {
         DateTimeOffset read;
         if (status.Text != "缓存读数" || !DateTimeOffset.TryParse(a.readAt, out read)
-            || DateTimeOffset.Now - read > TimeSpan.FromMinutes(30) || !w.LeftPercent.HasValue) return "#C4FFFFFF";
-        // 以原始剩余值判定，10% 属于红色，30% 恢复常规色。
-        return QuotaColor(w, "#F3F7FF");
+            || DateTimeOffset.Now - read > TimeSpan.FromMinutes(30) || !w.LeftPercent.HasValue) return "#C8D2E2";
+        // 以原始剩余值判定，10% 属于红色，30% 恢复翡翠绿健康色。
+        return QuotaColor(w, Healthy);
     }
     static string QuotaColor(Period w, string normal) {
         return w.LeftPercent <= 10 ? Critical : w.LeftPercent < 30 ? Warning : normal;
@@ -738,11 +889,11 @@ partial class Widget {
         return a.pin != null && a.pin.Length >= 4 ? "  " + a.pin.Substring(a.pin.Length-4) : "";
     }
     static TextBlock AccountLabel(Account a, double size, bool light = false) {
-        var name = Label(a.name ?? a.provider, size, light ? "#20242A" : "#FAFAFC");
+        var name = Label(a.name ?? a.provider, size, light ? "#20242A" : "#FFFFFF");
         name.FontWeight = FontWeights.SemiBold;
         string suffix = AccountSuffix(a);
         if (suffix.Length > 0) name.Inlines.Add(new System.Windows.Documents.Run(suffix) {
-            Foreground = Ink(light ? "#50565F" : "#B8FFFFFF"), FontSize = size-1, FontWeight = FontWeights.Normal });
+            Foreground = Ink(light ? "#50565F" : "#DCE4F0"), FontSize = size-1, FontWeight = FontWeights.Normal });
         return name;
     }
 
@@ -755,24 +906,63 @@ partial class Widget {
         return local.Date == DateTime.Today ? "今天 " + local.ToString("HH:mm") : local.ToString("MM/dd HH:mm");
     }
 
-    // 每个周期使用同一套圆环。0% 只保留底环和红色数值，满额绘制完整圆周。
+    // 精密矢量圆弧：替代 StrokeDashArray，避免满额/95% 在 12 点钟位置出现接缝捏合，
+    // 0% 可绘制精致的 12 点钟提示点，不再像被填满的暗环。
+    static Grid RingArc(double size, double stroke, double? leftPercent, string arcColor, string trackColor, double trackOpacity = 1, bool emptyDot = false) {
+        var grid = new Grid { Width = size, Height = size };
+        grid.Children.Add(new Ellipse {
+            Width = size, Height = size,
+            Stroke = Ink(trackColor), Opacity = trackOpacity,
+            StrokeThickness = stroke
+        });
+        if (!leftPercent.HasValue) return grid;
+        double pct = Math.Max(0, Math.Min(100, leftPercent.Value));
+        double r = (size - stroke) / 2.0;
+        double cx = size / 2.0, cy = size / 2.0;
+        if (pct >= 99.5) {
+            grid.Children.Add(new Ellipse {
+                Width = size, Height = size,
+                Stroke = Ink(arcColor), StrokeThickness = stroke
+            });
+        } else if (pct > 0) {
+            double visual = Math.Max(pct, 2.2);
+            double rad = visual / 100.0 * 2.0 * Math.PI;
+            var start = new Point(cx, cy - r);
+            var end = new Point(cx + r * Math.Sin(rad), cy - r * Math.Cos(rad));
+            var fig = new PathFigure { StartPoint = start, IsClosed = false };
+            fig.Segments.Add(new ArcSegment(end, new Size(r, r), 0, visual > 50, SweepDirection.Clockwise, true));
+            var geo = new PathGeometry();
+            geo.Figures.Add(fig);
+            geo.Freeze();
+            grid.Children.Add(new System.Windows.Shapes.Path {
+                Data = geo, Stroke = Ink(arcColor), StrokeThickness = stroke,
+                StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round
+            });
+        } else if (emptyDot) {
+            double dot = stroke * 1.25;
+            var mark = new Ellipse {
+                Width = dot, Height = dot, Fill = Ink(arcColor),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, Math.Max(0, (stroke - dot) / 2.0), 0, 0)
+            };
+            grid.Children.Add(mark);
+        }
+        return grid;
+    }
+
+    // 每个周期使用同一套精密矢量圆环。0% 显示清晰红轨 + 12 点钟红点，满额无缝闭合。
     static Grid Dial(double size, double stroke, Period period, string color, bool compact = false) {
         var dial = new Grid { Width = size, Height = size };
         bool empty = period != null && period.LeftPercent == 0;
         bool low = color == Critical || color == Warning;
-        // 低额度用中性半透明暗色衬底和亮色粗体，避免浅色桌面上出现大块红色背景。
-        if (low && !compact) dial.Children.Add(new Ellipse { Fill = Ink("#40000000") });
-        // 底环在低额度衬底上需要更实的白色，否则中性暗底会把整圈底纹吃掉，只剩下实心圆点。
-        dial.Children.Add(new Ellipse { Stroke = Ink(empty || compact ? color : "#FFFFFF"),
-            Opacity = compact ? (empty ? .38 : .19) : empty ? .78 : low ? .42 : .22,
-            StrokeThickness = stroke });
-        if (period != null && period.LeftPercent > 0) {
-            double length = Math.PI * (size-stroke) / stroke;
-            dial.Children.Add(new Ellipse { Stroke = Ink(color), StrokeThickness = stroke,
-                StrokeDashCap = PenLineCap.Round,
-                StrokeDashArray = new DoubleCollection { length * period.LeftPercent.Value/100, length },
-                RenderTransformOrigin = new Point(.5,.5), RenderTransform = new RotateTransform(-90) });
+        if (low && !compact) {
+            // 低额度给一层更实的深烟熏内底，即使盖在纯白窗口上，红/橙数字依然锐利清晰。
+            dial.Children.Add(new Ellipse { Fill = Ink("#54080A12") });
         }
+        string trackColor = color == Critical ? "#52FF5A52" : color == Warning ? "#48FFB340" : "#34FFFFFF";
+        dial.Children.Add(RingArc(size, stroke, period == null ? (double?)null : period.LeftPercent,
+            color, trackColor, 1.0, empty));
         return dial;
     }
 
@@ -780,67 +970,107 @@ partial class Widget {
         var direction = side ? Orientation.Vertical : Orientation.Horizontal;
         var strip = new StackPanel { Orientation = direction };
         string caption = status.Text.StartsWith("离线") ? "已离线" : side ? "剩余额度" : "剩余";
-        var heading = Label(caption, 12, "#FFFFFF");
+        var heading = Label(caption, 11.5, "#FFFFFF");
         heading.FontWeight = FontWeights.SemiBold;
-        if (side) strip.Children.Add(Line(heading, PinButton()));
-        else {
-            var tools = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        if (side) {
+            var topBar = Line(heading, PinButton());
+            topBar.Margin = new Thickness(3, 0, 1, 2);
+            strip.Children.Add(topBar);
+        } else {
+            var tools = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 4, 0) };
             tools.Children.Add(PinButton());
+            heading.HorizontalAlignment = HorizontalAlignment.Center;
             tools.Children.Add(heading);
             strip.Children.Add(tools);
         }
-        if (visible.Length == 0) strip.Children.Add(Label(" 暂无额度", 12, "#DDFFFFFF"));
+        if (visible.Length == 0) strip.Children.Add(Label(" 暂无额度", 11.5, "#E4EBF6"));
         foreach (var a in visible) {
             var windows = Windows(a);
             bool hasBalance = !String.IsNullOrWhiteSpace(a.balance);
             int slots = windows.Length + (hasBalance ? 1 : 0);
-            var group = new StackPanel { Width = side ? 94 : 90*slots-4 };
-            var name = AccountLabel(a,11);
+            var group = new StackPanel { Width = side ? 88 : 88*slots-4 };
+            var name = AccountLabel(a, 11);
             name.ToolTip = name.Text;
-            // 较长的名称连同账号尾号等比缩小，避免同一平台的不同账号无法区分。
             group.Children.Add(new Viewbox { Child = name, StretchDirection = StretchDirection.DownOnly,
                 HorizontalAlignment = HorizontalAlignment.Left });
             var periods = new StackPanel { Orientation = direction };
             foreach (var w in windows) {
-                var cell = new StackPanel { Orientation = Orientation.Horizontal, Width = 86,
-                    Margin = new Thickness(0,side ? 7 : 3,side || (w == windows.Last() && !hasBalance) ? 0 : 4,0) };
+                var cell = new StackPanel { Orientation = Orientation.Horizontal, Width = 84,
+                    Margin = new Thickness(0, side ? 7 : 4, side || (w == windows.Last() && !hasBalance) ? 0 : 4, 0) };
                 string color = Tone(a,w);
-                var dial = Dial(40,3,w,color);
-                var value = Label(Percent(w),12,TextTone(color));
-                value.FontWeight = color == Critical ? FontWeights.Bold : FontWeights.SemiBold;
+                var dial = Dial(38, 3.3, w, color);
+                var value = Label(Percent(w), 11.2, TextTone(color));
+                value.FontWeight = FontWeights.Bold;
+                System.Windows.Documents.Typography.SetNumeralAlignment(value, FontNumeralAlignment.Tabular);
                 dial.Children.Add(new Viewbox { Child = value, Margin = new Thickness(5),
                     StretchDirection = StretchDirection.DownOnly });
                 cell.Children.Add(dial);
-                // 短周期、日期和时刻分行，缩窄侧栏后仍能看到跨天重置日期。
-                var info = new StackPanel { Width = 42, Margin = new Thickness(4,0,0,0),
+                var info = new StackPanel { Width = 42, Margin = new Thickness(5,0,0,0),
                     VerticalAlignment = VerticalAlignment.Center };
-                info.Children.Add(Label(ShortName(w.name),11,"#F4F5F8"));
+                var pTag = Label(ShortName(w.name), 11, "#FFFFFF");
+                pTag.FontWeight = FontWeights.SemiBold;
+                info.Children.Add(pTag);
                 string stamp = ResetAt(w.resetsAt);
-                info.Children.Add(Label(stamp == "已到重置时间" ? "待更新" : stamp.Replace(" ","\n"),10,"#D6FFFFFF"));
+                var rText = Label(stamp == "已到重置时间" ? "待更新" : stamp.Replace(" ","\n"), 10, "#E4EBF5");
+                System.Windows.Documents.Typography.SetNumeralAlignment(rText, FontNumeralAlignment.Tabular);
+                info.Children.Add(rText);
                 cell.ToolTip = name.Text + " · " + ShortName(w.name) + " 剩余 " + Percent(w) + "\n" + Reset(w.resetsAt);
-                ToolTipService.SetInitialShowDelay(cell,300);
+                ToolTipService.SetInitialShowDelay(cell, 300);
                 cell.Children.Add(info);
                 periods.Children.Add(cell);
             }
-            // 余额型账户在缩略形态中占一格，直接显示余额文本；没有百分比圆环。
+            // 余额型账户配统一尺寸的翡翠微章，视觉节奏与相邻圆环完全对齐。
             if (hasBalance) {
-                var cell = new StackPanel { Orientation = Orientation.Horizontal, Width = 86,
-                    Margin = new Thickness(0, side ? 7 : 3, 0, 0) };
-                var info = new StackPanel { Width = 86, VerticalAlignment = VerticalAlignment.Center };
-                info.Children.Add(Label("余额", 11, "#F4F5F8"));
-                var amount = Label(a.balance, 12, "#F3F7FF");
-                amount.FontWeight = FontWeights.SemiBold;
+                var cell = new StackPanel { Orientation = Orientation.Horizontal, Width = 84,
+                    Margin = new Thickness(0, side ? 7 : 4, 0, 0) };
+                var emblem = new Border {
+                    Width = 34, Height = 34, Margin = new Thickness(2, 2, 5, 2),
+                    CornerRadius = new CornerRadius(17),
+                    Background = Ink("#360A1812"),
+                    BorderBrush = Ink("#7530D158"),
+                    BorderThickness = new Thickness(1.6),
+                    Child = new TextBlock {
+                        Text = CurrencyGlyph(a.balance), FontSize = 14, FontWeight = FontWeights.SemiBold,
+                        Foreground = Ink("#6EE7B7"),
+                        HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
+                    }
+                };
+                cell.Children.Add(emblem);
+                var info = new StackPanel { Width = 43, VerticalAlignment = VerticalAlignment.Center };
+                info.Children.Add(Label("余额", 10.5, "#E4EBF5"));
+                var amount = Label(a.balance, 11.8, "#FFFFFF");
+                amount.FontWeight = FontWeights.Bold;
+                System.Windows.Documents.Typography.SetNumeralAlignment(amount, FontNumeralAlignment.Tabular);
                 info.Children.Add(amount);
                 cell.Children.Add(info);
                 cell.ToolTip = name.Text + " · 余额 " + a.balance;
-                ToolTipService.SetInitialShowDelay(cell,300);
+                ToolTipService.SetInitialShowDelay(cell, 300);
                 periods.Children.Add(cell);
             }
             group.Children.Add(periods);
-            strip.Children.Add(new Border { Child = group, BorderBrush = Ink("#29FFFFFF"),
-                BorderThickness = side ? new Thickness(0,1,0,0) : new Thickness(1,0,0,0),
-                Padding = side ? new Thickness(0,8,0,0) : new Thickness(10,0,0,0),
-                Margin = side ? new Thickness(0,9,0,0) : new Thickness(9,0,0,0) });
+            if (side) {
+                // 竖条内每组账号包一层精致微磨砂玻璃子块，贴边侧栏更具 VisionOS 悬浮控制条质感。
+                strip.Children.Add(new Border {
+                    Child = group,
+                    CornerRadius = new CornerRadius(12),
+                    Background = GlassPodFill(),
+                    BorderBrush = GlassPodRim(),
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(8, 7, 8, 8),
+                    Margin = new Thickness(0, 7, 0, 0),
+                    SnapsToDevicePixels = true
+                });
+            } else {
+                var wrap = new StackPanel { Orientation = Orientation.Horizontal };
+                wrap.Children.Add(new Border {
+                    Width = 1, Height = 36, VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(8, 0, 10, 0),
+                    Background = FeatheredDivider(false),
+                    SnapsToDevicePixels = true
+                });
+                wrap.Children.Add(group);
+                strip.Children.Add(wrap);
+            }
         }
         return new Viewbox { Child = strip, StretchDirection = StretchDirection.DownOnly };
     }
@@ -849,22 +1079,24 @@ partial class Widget {
             .Where(item => item.w.LeftPercent.HasValue).OrderBy(item => item.w.LeftPercent).FirstOrDefault();
         // 只显示余额型账户时没有可比较的百分比，改显示第一个可见账户的余额。
         var funded = lowest == null ? visible.FirstOrDefault(a => !String.IsNullOrWhiteSpace(a.balance)) : null;
-        string color = lowest == null ? "#C4FFFFFF" : Tone(lowest.a, lowest.w);
-        var grid = Dial(96,5,lowest == null ? null : lowest.w,color);
+        string color = lowest == null ? (funded != null ? Healthy : "#C8D2E2") : Tone(lowest.a, lowest.w);
+        var grid = Dial(98, 5.2, lowest == null ? null : lowest.w, color);
         var text = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
         text.Children.Add(PinButton());
-        var value = Label(lowest != null ? Percent(lowest.w) : funded != null ? funded.balance : "—", lowest == null ? 14 : 17,
+        var value = Label(lowest != null ? Percent(lowest.w) : funded != null ? funded.balance : "—", lowest == null ? 14 : 17.5,
             TextTone(color));
         value.FontWeight = FontWeights.Bold;
         value.TextAlignment = TextAlignment.Center;
+        System.Windows.Documents.Typography.SetNumeralAlignment(value, FontNumeralAlignment.Tabular);
         text.Children.Add(value);
         string detailText = status.Text.StartsWith("离线") ? "已离线" : lowest != null ? ShortName(lowest.w.name) + " 剩余" : funded != null ? "余额" : "无读数";
-        var detail = Label(detailText, 10, "#EAFFFFFF");
+        var detail = Label(detailText, 10.2, "#F2F6FC");
         detail.TextAlignment = TextAlignment.Center;
         text.Children.Add(detail);
         if (lowest != null) {
-            var reset = Label(ResetAt(lowest.w.resetsAt), 10, "#F0FFFFFF");
+            var reset = Label(ResetAt(lowest.w.resetsAt), 9.8, "#E4EBF5");
             reset.TextAlignment = TextAlignment.Center;
+            System.Windows.Documents.Typography.SetNumeralAlignment(reset, FontNumeralAlignment.Tabular);
             text.Children.Add(reset);
             grid.ToolTip = lowest.a.name + " · " + Reset(lowest.w.resetsAt) + " · 单击展开";
         } else if (funded != null) {
