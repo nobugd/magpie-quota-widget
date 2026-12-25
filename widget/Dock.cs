@@ -16,6 +16,8 @@ partial class Widget {
     public class Position {
         public string edge { get; set; }
         public bool ring { get; set; }
+        public bool taskbar { get; set; }
+        public double? taskbarX { get; set; }
         public double x { get; set; }
         public double y { get; set; }
     }
@@ -69,19 +71,25 @@ partial class Widget {
 
     void InitDock() {
         Content = card;
+        bool restoreBar = false;
         try {
             if (File.Exists(positionFile)) {
                 var p = json.Deserialize<Position>(File.ReadAllText(positionFile));
                 if (p != null && new[] {"", "Top", "Bottom", "Left", "Right"}.Contains(p.edge)) {
                     edge = p.edge;
+                    restoreBar = p.taskbar;
+                    barPreference = p.taskbarX;
                     ringMenu.Checked = p.ring;
                     Left = p.x;
                     Top = p.y;
                 }
             }
         } catch (Exception) { status.Text = "位置读取失败"; }
+        InitTaskbar(restoreBar);
+        peekTimer.Tick += (s,e) => UpdatePeek();
         LocationChanged += (s,e) => SyncPin();
         IsVisibleChanged += (s,e) => {
+            SyncPeek();
             if (IsVisible) Dispatcher.BeginInvoke(new Action(SyncPin));
             else {
                 if (pressing || dragging) AbortDrag();
@@ -91,6 +99,7 @@ partial class Widget {
             }
         };
         Closed += (s,e) => {
+            peekTimer.Stop();
             CancelSlide();
             if (snapHint != null) {
                 snapHint.BeginAnimation(Window.OpacityProperty, null);
@@ -325,6 +334,7 @@ partial class Widget {
         ApplyTint();
         HideSnapHint(true);
         if (!wasDragging) return;
+        if (DropOnTaskbar()) return;
         // 松手后按未叠加磁吸的原始位置判定：仍在磁吸区内就吸附，否则保持落点。
         string target; double distance; Rect work; IntPtr monitor;
         target = SnapEdge(rawLeft, rawTop, ActualWidth, ActualHeight, CursorInDip(), out distance, out work, out monitor, false);
@@ -554,8 +564,38 @@ partial class Widget {
             RenderTransformOrigin = new Point(.5,.5), RenderTransform = new ScaleTransform() };
     }
 
-    // WS_EX_TRANSPARENT 作用于整扇窗口。钉住后仅图钉使用独立的从属窗口，
-    // 其余部分由 Windows 直接投递给下方应用，不轮询鼠标，也不安装全局钩子。
+    // 穿透窗口收不到 MouseMove。仅在钉住且可见时读取系统指针，不安装全局钩子。
+    readonly System.Windows.Threading.DispatcherTimer peekTimer = new System.Windows.Threading.DispatcherTimer {
+        Interval = TimeSpan.FromMilliseconds(25)
+    };
+    const double PeekRadius = 92;
+    readonly RadialGradientBrush peek = new RadialGradientBrush {
+        MappingMode = BrushMappingMode.Absolute, RadiusX = PeekRadius, RadiusY = PeekRadius,
+        GradientStops = {
+            new GradientStop(Colors.Transparent, 0), new GradientStop(Colors.Transparent, .32),
+            new GradientStop(Color.FromArgb(64,0,0,0), .58), new GradientStop(Colors.Black, 1)
+        }
+    };
+    void SyncPeek() {
+        peekTimer.IsEnabled = passMenu.Checked && IsVisible;
+        if (peekTimer.IsEnabled) UpdatePeek();
+        else ((Border)Content).OpacityMask = null;
+    }
+    void UpdatePeek() {
+        var surface = (Border)Content;
+        CursorPoint cursor;
+        if (!GetCursorPos(out cursor) || PresentationSource.FromVisual(surface) == null) return;
+        var p = surface.PointFromScreen(new Point(cursor.X,cursor.Y));
+        if (p.X < -PeekRadius || p.X > surface.ActualWidth + PeekRadius ||
+            p.Y < -PeekRadius || p.Y > surface.ActualHeight + PeekRadius) {
+            if (surface.OpacityMask != null) surface.OpacityMask = null;
+            return;
+        }
+        if (peek.Center != p) peek.Center = peek.GradientOrigin = p;
+        if (surface.OpacityMask != peek) surface.OpacityMask = peek;
+    }
+
+    // 图钉使用独立的从属窗口，不受局部透明蒙版影响。
     void SyncPin() {
         var anchor = edge == "" ? cardPin : previewPin;
         if (!passMenu.Checked || !IsVisible || anchor == null || !anchor.IsVisible ||
@@ -621,9 +661,13 @@ partial class Widget {
             SetPosition(fromL, fromT);
             SlideTo(toL, toT);
         }
+        SavePosition(toL, toT);
+    }
+    void SavePosition(double toL, double toT) {
         try {
             Directory.CreateDirectory(state);
-            File.WriteAllText(positionFile, json.Serialize(new Position { edge = edge, ring = ringMenu.Checked, x = toL, y = toT }));
+            File.WriteAllText(positionFile, json.Serialize(new Position { edge = edge, ring = ringMenu.Checked,
+                taskbar = taskbarMenu.Checked, taskbarX = barPreference, x = toL, y = toT }));
         } catch (Exception) { tray.ShowBalloonTip(2500, "额度悬浮窗", "位置保存失败，请检查状态目录权限", Forms.ToolTipIcon.Warning); }
     }
     void AlignEdge() {
@@ -666,6 +710,7 @@ partial class Widget {
         }
         AlignEdge();
         SyncPin();
+        SyncPeek();
     }
     static string ShortName(string name) {
         return name == "5 hours" ? "5h" : name == "7 days" ? "7d" : name == "Month" ? "月" : name;
@@ -684,14 +729,20 @@ partial class Widget {
         if (status.Text != "缓存读数" || !DateTimeOffset.TryParse(a.readAt, out read)
             || DateTimeOffset.Now - read > TimeSpan.FromMinutes(30) || !w.LeftPercent.HasValue) return "#C4FFFFFF";
         // 以原始剩余值判定，10% 属于红色，30% 恢复常规色。
-        return w.LeftPercent <= 10 ? Critical : w.LeftPercent < 30 ? Warning : "#F3F7FF";
+        return QuotaColor(w, "#F3F7FF");
     }
-    static TextBlock AccountLabel(Account a, double size) {
-        var name = Label(a.name ?? a.provider, size, "#FAFAFC");
+    static string QuotaColor(Period w, string normal) {
+        return w.LeftPercent <= 10 ? Critical : w.LeftPercent < 30 ? Warning : normal;
+    }
+    static string AccountSuffix(Account a) {
+        return a.pin != null && a.pin.Length >= 4 ? "  " + a.pin.Substring(a.pin.Length-4) : "";
+    }
+    static TextBlock AccountLabel(Account a, double size, bool light = false) {
+        var name = Label(a.name ?? a.provider, size, light ? "#20242A" : "#FAFAFC");
         name.FontWeight = FontWeights.SemiBold;
-        string pin = a.pin ?? "";
-        if (pin.Length >= 4) name.Inlines.Add(new System.Windows.Documents.Run("  " + pin.Substring(pin.Length-4)) {
-            Foreground = Ink("#B8FFFFFF"), FontSize = size-1, FontWeight = FontWeights.Normal });
+        string suffix = AccountSuffix(a);
+        if (suffix.Length > 0) name.Inlines.Add(new System.Windows.Documents.Run(suffix) {
+            Foreground = Ink(light ? "#50565F" : "#B8FFFFFF"), FontSize = size-1, FontWeight = FontWeights.Normal });
         return name;
     }
 
@@ -705,14 +756,15 @@ partial class Widget {
     }
 
     // 每个周期使用同一套圆环。0% 只保留底环和红色数值，满额绘制完整圆周。
-    static Grid Dial(double size, double stroke, Period period, string color) {
+    static Grid Dial(double size, double stroke, Period period, string color, bool compact = false) {
         var dial = new Grid { Width = size, Height = size };
         bool empty = period != null && period.LeftPercent == 0;
         bool low = color == Critical || color == Warning;
         // 低额度用中性半透明暗色衬底和亮色粗体，避免浅色桌面上出现大块红色背景。
-        if (low) dial.Children.Add(new Ellipse { Fill = Ink("#40000000") });
+        if (low && !compact) dial.Children.Add(new Ellipse { Fill = Ink("#40000000") });
         // 底环在低额度衬底上需要更实的白色，否则中性暗底会把整圈底纹吃掉，只剩下实心圆点。
-        dial.Children.Add(new Ellipse { Stroke = Ink(empty ? color : "#FFFFFF"), Opacity = empty ? .78 : low ? .42 : .22,
+        dial.Children.Add(new Ellipse { Stroke = Ink(empty || compact ? color : "#FFFFFF"),
+            Opacity = compact ? (empty ? .38 : .19) : empty ? .78 : low ? .42 : .22,
             StrokeThickness = stroke });
         if (period != null && period.LeftPercent > 0) {
             double length = Math.PI * (size-stroke) / stroke;

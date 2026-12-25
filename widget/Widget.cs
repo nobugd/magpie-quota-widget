@@ -92,6 +92,7 @@ partial class Widget : Window {
     }
 
     void Reveal() {
+        if (taskbarMenu.Checked) SetTaskbar(false);
         // 右键隐藏、穿透或屏幕工作区变化后，双击仍应得到可见、可交互的窗口。
         CancelSlide();
         Show();
@@ -160,14 +161,17 @@ partial class Widget : Window {
         tray.Icon = trayIcon;
         tray.Text = Title;
         tray.ContextMenu = new Forms.ContextMenu();
-        tray.ContextMenu.MenuItems.Add("显示 / 隐藏", (s,e) => { if (IsVisible) Hide(); else Show(); });
+        var visibilityMenu = tray.ContextMenu.MenuItems.Add("显示 / 隐藏", (s,e) => ToggleVisibility());
+        tray.ContextMenu.Popup += (s,e) => visibilityMenu.Text = taskbarMenu.Checked
+            ? (barHidden ? "显示任务栏额度条" : "隐藏任务栏额度条") : (IsVisible ? "隐藏悬浮窗" : "显示悬浮窗");
+        tray.ContextMenu.MenuItems.Add(taskbarMenu);
         tray.ContextMenu.MenuItems.Add(topMenu);
         topMenu.Click += (s,e) => { Topmost = !Topmost; PlaceGlass(); };
         tray.ContextMenu.MenuItems.Add("退出悬浮窗", (s,e) => Close());
         tray.ContextMenu.MenuItems.Add(1, passMenu);
         tray.ContextMenu.MenuItems.Add(2, ringMenu);
         tray.Visible = true;
-        MouseRightButtonUp += (s,e) => Hide();
+        MouseRightButtonUp += OpenWidgetMenu;
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
         // 服务模式绑定启动者进程。即使宿主异常终止，也不会留下孤立窗口。
         var args = Environment.GetCommandLineArgs();
@@ -236,6 +240,7 @@ partial class Widget : Window {
             lastView = view;
             status.Text = message;
             visible = accounts;
+            RenderBar();
             rows.Children.Clear();
             foreach (var a in visible) RenderAccount(a);
             if (rows.Children.Count == 0) rows.Children.Add(Label("暂无可显示的额度窗口", 13, "#D9FFFFFF"));
