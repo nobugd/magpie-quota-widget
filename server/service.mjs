@@ -39,7 +39,7 @@ export function service(port, widget) {
     } else if (origin && origin !== 'http://' + host) return send(403, '来源无效')
     try {
       if (req.method === 'GET') {
-        if (path === '/health') return send(200, { name: 'magpie-quota-widget', version: '0.1.2', pid: process.pid })
+        if (path === '/health') return send(200, { name: 'magpie-quota-widget', version: '0.2.0', pid: process.pid })
         if (path === '/') return send(200, (await page('settings.html')).replace('TOKEN', token), 'text/html')
         if (path === '/settings.js') return send(200, await page('settings.js'), 'text/javascript')
         if (path === '/style.css') return send(200, await page('style.css'), 'text/css')

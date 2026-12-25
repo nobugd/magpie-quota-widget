@@ -1,6 +1,6 @@
 {
   "name": "magpie-quota-widget",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "A glassy always-on-top quota widget for Magpie on Windows, with click-through pin mode, multi-monitor snapping and a local settings page.",
   "type": "module",
   "main": "./index.mjs",
@@ -10,6 +10,7 @@
     "page",
     "widget",
     "README.md",
+    "README.en.md",
     "LICENSE"
   ],
   "os": [
