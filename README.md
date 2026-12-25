@@ -26,6 +26,30 @@
 
 ![顶部横条钉住](https://raw.githubusercontent.com/nobugd/magpie-quota-widget/main/docs/screenshots/strip-top-pinned.png)
 
+### 任务栏模式
+
+任务栏额度条跟随 Windows 的深色 / 浅色任务栏主题，截图使用合成背景与演示数据。
+
+| 直线进度条（深色） | 直线进度条（浅色） |
+| --- | --- |
+| ![任务栏直线进度条（深色）](https://raw.githubusercontent.com/nobugd/magpie-quota-widget/main/docs/screenshots/taskbar-linear-dark.png) | ![任务栏直线进度条（浅色）](https://raw.githubusercontent.com/nobugd/magpie-quota-widget/main/docs/screenshots/taskbar-linear-light.png) |
+
+| 同心圆环（深色） | 同心圆环（浅色） |
+| --- | --- |
+| ![任务栏同心圆环（深色）](https://raw.githubusercontent.com/nobugd/magpie-quota-widget/main/docs/screenshots/taskbar-ring-dark.png) | ![任务栏同心圆环（浅色）](https://raw.githubusercontent.com/nobugd/magpie-quota-widget/main/docs/screenshots/taskbar-ring-light.png) |
+
+| 详情卡片（深色） | 详情卡片（浅色） |
+| --- | --- |
+| ![任务栏详情卡片（深色）](https://raw.githubusercontent.com/nobugd/magpie-quota-widget/main/docs/screenshots/taskbar-popover-dark.png) | ![任务栏详情卡片（浅色）](https://raw.githubusercontent.com/nobugd/magpie-quota-widget/main/docs/screenshots/taskbar-popover-light.png) |
+
+| 右键菜单（深色） | 右键菜单（浅色） |
+| --- | --- |
+| ![任务栏右键菜单（深色）](https://raw.githubusercontent.com/nobugd/magpie-quota-widget/main/docs/screenshots/taskbar-menu-dark.png) | ![任务栏右键菜单（浅色）](https://raw.githubusercontent.com/nobugd/magpie-quota-widget/main/docs/screenshots/taskbar-menu-light.png) |
+
+| 悬停完整读数（深色） | 悬停完整读数（浅色） |
+| --- | --- |
+| ![任务栏悬停完整读数（深色）](https://raw.githubusercontent.com/nobugd/magpie-quota-widget/main/docs/screenshots/taskbar-hover-dark.png) | ![任务栏悬停完整读数（浅色）](https://raw.githubusercontent.com/nobugd/magpie-quota-widget/main/docs/screenshots/taskbar-hover-light.png) |
+
 ## 功能
 
 - 卡片、顶部/底部横条、左侧/右侧竖条和圆环四种形态；贴边横条/竖条支持「直线进度条」与「圆环」两种样式切换（右键菜单或托盘可切）。直线样式下进度线紧贴所停靠的屏幕边缘（上边贴顶、下边贴底、左右贴侧边竖线），每个账号独立成组并显示周期、剩余比例与紧凑重置时刻；圆环样式保留每账户同心圆环。单击贴边窗口展开卡片。
