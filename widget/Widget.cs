@@ -246,6 +246,7 @@ partial class Widget : Window {
         };
         scroller.Resources.Add(typeof(System.Windows.Controls.Primitives.ScrollBar), SlimScrollBarStyle());
         panel.Children.Add(scroller);
+        panel.LayoutTransform = uiScaleTransform;
         // 外框超椭圆半径 30 + 内边距 15 + 嵌套子卡圆角 14，达成同心圆角几何比例。
         card = Surface(panel, 30, new Thickness(15, 15, 15, 15));
         SourceInitialized += (s,e) => EnableGlass();
@@ -266,7 +267,9 @@ partial class Widget : Window {
         tray.ContextMenu.MenuItems.Add("退出悬浮窗", (s,e) => Close());
         tray.ContextMenu.MenuItems.Add(1, passMenu);
         tray.ContextMenu.MenuItems.Add(2, peekMenu);
-        tray.ContextMenu.MenuItems.Add(3, ringMenu);
+        tray.ContextMenu.MenuItems.Add(3, dockStyleMenu);
+        tray.ContextMenu.MenuItems.Add(4, ringMenu);
+        tray.ContextMenu.MenuItems.Add(5, BuildScaleTrayMenu());
         tray.Visible = true;
         MouseRightButtonUp += OpenWidgetMenu;
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
@@ -408,19 +411,14 @@ partial class Widget : Window {
             DockPanel.SetDock(reset, Dock.Right);
             line.Children.Add(reset);
             bool low = color == Critical || color == Warning;
-            var value = Label(Percent(w), 13.2, TextTone(color));
+            var value = Label(Percent(w), 13.5, TextTone(color));
             value.FontWeight = FontWeights.Bold;
-            value.TextAlignment = TextAlignment.Center;
+            value.TextAlignment = TextAlignment.Right;
+            value.Width = 46;
+            value.Margin = new Thickness(7, 0, 0, 0);
             System.Windows.Documents.Typography.SetNumeralAlignment(value, FontNumeralAlignment.Tabular);
-            var badge = new Border {
-                Width = 48, Margin = new Thickness(7, 0, 0, 0), Child = value,
-                Background = low ? Ink("#52080A12") : Brushes.Transparent,
-                BorderBrush = color == Critical ? Ink("#75FF5E57") : color == Warning ? Ink("#75FFB340") : Brushes.Transparent,
-                BorderThickness = new Thickness(low ? 0.9 : 0),
-                CornerRadius = new CornerRadius(7), Padding = new Thickness(0, 1, 0, 1)
-            };
-            DockPanel.SetDock(badge, Dock.Right);
-            line.Children.Add(badge);
+            DockPanel.SetDock(value, Dock.Right);
+            line.Children.Add(value);
             line.Children.Add(Meter(w, color, 6));
             group.Children.Add(line);
         }

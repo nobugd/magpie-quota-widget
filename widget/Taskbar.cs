@@ -350,6 +350,61 @@ partial class Widget {
         return null;
     }
 
+    // Apple Control Center 风格内嵌尺寸步进器（菜单内直接点击 − / 100% / + 实时缩放，不关闭菜单）。
+    FrameworkElement CreateScaleStepper(bool light) {
+        var fg = Ink(light ? "#1D1D1F" : "#F5F5F7");
+        var muted = Ink(light ? "#6E6E73" : "#A0A6B4");
+        var btnBg = Ink(light ? "#10000000" : "#16FFFFFF");
+        var btnHover = Ink(light ? "#1E000000" : "#26FFFFFF");
+
+        var pctText = new TextBlock {
+            Text = (int)Math.Round(uiScale * 100) + "%",
+            FontSize = 11.5, FontWeight = FontWeights.SemiBold, Foreground = fg,
+            VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center,
+            Width = 40, TextAlignment = TextAlignment.Center, Cursor = Cursors.Hand,
+            ToolTip = "点击恢复 100%"
+        };
+        Typography.SetNumeralAlignment(pctText, FontNumeralAlignment.Tabular);
+        pctText.MouseLeftButtonUp += (s, e) => {
+            e.Handled = true;
+            SetUiScale(1.0);
+            pctText.Text = (int)Math.Round(uiScale * 100) + "%";
+        };
+
+        Func<string, double, Border> makeBtn = (glyph, delta) => {
+            var b = new Border {
+                Width = 24, Height = 22, CornerRadius = new CornerRadius(5),
+                Background = btnBg, Cursor = Cursors.Hand,
+                Child = new TextBlock {
+                    Text = glyph, FontSize = 13, FontWeight = FontWeights.Medium, Foreground = fg,
+                    HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
+                }
+            };
+            b.MouseEnter += (s, e) => b.Background = btnHover;
+            b.MouseLeave += (s, e) => b.Background = btnBg;
+            b.MouseLeftButtonUp += (s, e) => {
+                e.Handled = true;
+                SetUiScale(uiScale + delta);
+                pctText.Text = (int)Math.Round(uiScale * 100) + "%";
+            };
+            return b;
+        };
+
+        var controls = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        controls.Children.Add(makeBtn("−", -0.05));
+        controls.Children.Add(pctText);
+        controls.Children.Add(makeBtn("+", 0.05));
+
+        var row = new DockPanel { Margin = new Thickness(10, 5, 8, 5) };
+        DockPanel.SetDock(controls, Dock.Right);
+        row.Children.Add(controls);
+        row.Children.Add(new TextBlock {
+            Text = "尺寸", FontSize = 12.5, Foreground = muted,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        return row;
+    }
+
     void OpenWidgetMenu(object sender, MouseButtonEventArgs e) {
         e.Handled = true;
         var barInst = BarForSender(sender);
@@ -399,6 +454,14 @@ partial class Widget {
         } else {
             menu.Items.Add(CreateAppleMenuItem("嵌入任务栏", light, false, false, () =>
                 Dispatcher.BeginInvoke(new Action(() => SetTaskbar(true)))));
+            menu.Items.Add(CreateAppleSeparator(light));
+            menu.Items.Add(CreateAppleMenuItem("贴边直线样式", light, true, dockLinear && !ringMenu.Checked, () =>
+                Dispatcher.BeginInvoke(new Action(() => SetDockStyle(true)))));
+            menu.Items.Add(CreateAppleMenuItem("贴边圆环样式", light, true, !dockLinear && !ringMenu.Checked, () =>
+                Dispatcher.BeginInvoke(new Action(() => SetDockStyle(false)))));
+            menu.Items.Add(CreateAppleSeparator(light));
+            menu.Items.Add(CreateScaleStepper(light));
+            menu.Items.Add(CreateAppleSeparator(light));
             menu.Items.Add(CreateAppleMenuItem(passMenu.Checked ? "取消钉住" : "钉住并穿透", light, false, false, () =>
                 Dispatcher.BeginInvoke(new Action(TogglePass))));
             menu.Items.Add(CreateAppleMenuItem("钉住时鼠标靠近渐隐", light, true, peekMenu.Checked, () =>
@@ -465,7 +528,7 @@ partial class Widget {
             UpdateCardAction();
         }
         taskbarMenu.Checked = enabled;
-        passMenu.Enabled = ringMenu.Enabled = topMenu.Enabled = !enabled;
+        passMenu.Enabled = ringMenu.Enabled = dockStyleMenu.Enabled = topMenu.Enabled = !enabled;
         barHidden = false;
         if (enabled) {
             FinishSlide();
@@ -539,10 +602,11 @@ partial class Widget {
         popoverOwner = inst;
         UpdateCardAction();
         CancelSlide();
-        Width = CardWidth;
+        Width = Math.Round(CardWidth * uiScale);
+        card.Padding = ScaleThickness(new Thickness(15, 15, 15, 15), uiScale);
         Content = card;
         UpdateLayout();
-        PaintSurface((Border)Content, 30);
+        PaintSurface((Border)Content, 30 * uiScale);
         PositionPopover();
         double finalTop = Top;
         Topmost = true;
@@ -608,7 +672,7 @@ partial class Widget {
         UpdateCardAction();
         if (taskbarMenu.Checked) {
             taskbarMenu.Checked = false;
-            passMenu.Enabled = ringMenu.Enabled = topMenu.Enabled = true;
+            passMenu.Enabled = ringMenu.Enabled = dockStyleMenu.Enabled = topMenu.Enabled = true;
             barTimer.Stop();
             RemoveAllBars();
             edge = "";
@@ -626,7 +690,7 @@ partial class Widget {
         hasSavedDesktopPos = false;
         UpdateCardAction();
         taskbarMenu.Checked = false;
-        passMenu.Enabled = ringMenu.Enabled = topMenu.Enabled = true;
+        passMenu.Enabled = ringMenu.Enabled = dockStyleMenu.Enabled = topMenu.Enabled = true;
         barTimer.Stop();
         RemoveAllBars();
         edge = "";
