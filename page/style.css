@@ -1,7 +1,0 @@
-body{background:#0b0b0d;color:#fafafa;font:15px/1.6 "Microsoft YaHei UI",sans-serif;margin:0}
-main{max-width:480px;margin:5vh auto;padding:28px;background:linear-gradient(145deg,#ffffff12,#ffffff06);border:1px solid #ffffff24;border-radius:26px}
-small,output,a,span{color:#f3f7ff}h1{margin:6px 0}h2{margin:26px 0 8px;font-size:16px}
-label{display:block;margin:6px 0;background:#ffffff10;border-radius:10px;padding:12px}
-input{accent-color:#f3f7ff;margin-right:10px}input[type=range]{width:100%}
-button{border:none;padding:10px 22px;background:#f3f7ff;border-radius:22px;color:#151518;font-weight:bold;cursor:pointer}
-#stop{background:#303034;color:white}p{color:#c6c6cb}button:disabled{opacity:.5}

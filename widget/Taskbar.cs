@@ -21,7 +21,7 @@ using Forms = System.Windows.Forms;
 
 partial class Widget {
     delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
-    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindow(string cls, string title);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc proc, IntPtr lParam);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, StringBuilder sb, int max);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
@@ -44,7 +44,9 @@ partial class Widget {
         public string Key;
         public bool IsPrimary;
         public NativeRect Bounds;
-        public NativeRect MonitorBounds;
+        public Rect[] Gaps;
+        public double? StartX;
+        public bool Folded, LeftAligned;
     }
 
     sealed class BarInstance {
@@ -57,18 +59,16 @@ partial class Widget {
         public Rect Slot;
         public HwndSource Source;
         public Grid Root;
-        public Border Panel;
         public Border HoverOverlay;
         public ScaleTransform PressScale;
-        public int DownX, GrabOffset;
-        public int PageOffset;
+        public int DownX, DownY, GrabOffset;
+        public int PageOffset, VisibleCount;
         public bool Hovered, Pressing, Moving;
-        public string LastRenderKey;
+        public string LastRenderKey, TipView;
+        public bool TipLight, TipOverflow;
     }
 
-    readonly Forms.MenuItem taskbarMenu = new Forms.MenuItem("嵌入任务栏");
-    readonly Forms.MenuItem allScreensMenu = new Forms.MenuItem("所有屏幕任务栏显示");
-    readonly Forms.MenuItem barStyleMenu = new Forms.MenuItem("任务栏直线进度条");
+    bool embedded;
     readonly DispatcherTimer barTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
     readonly Dictionary<IntPtr, BarInstance> bars = new Dictionary<IntPtr, BarInstance>();
     Dictionary<string, double> barSlotsPref = new Dictionary<string, double>();
@@ -76,7 +76,8 @@ partial class Widget {
     bool taskbarAllScreens = false;
     bool taskbarLinear = true;
     string taskbarScreen;
-    bool probing, barHidden, lightBar;
+    bool probing, probePending, barHidden, lightBar, waitingForSpace;
+    int missedProbes;
     bool barPopover;
     BarInstance popoverOwner;
     DateTime popoverClosedAt = DateTime.MinValue;
@@ -84,8 +85,8 @@ partial class Widget {
     double savedDesktopLeft, savedDesktopTop;
     bool hasSavedDesktopPos;
 
-    // 枚举所有可见且处于屏幕内（非自动隐藏收起）的横向任务栏：主屏 Shell_TrayWnd + 各副屏 Shell_SecondaryTrayWnd。
-    static List<TaskbarInfo> FindTaskbars() {
+    // 定位时保留自动隐藏的任务栏，避免误判为显示器断开。拖放和菜单只使用可见任务栏。
+    static List<TaskbarInfo> FindTaskbars(bool includeFolded = false) {
         var list = new List<TaskbarInfo>();
         EnumWindows((hwnd, lParam) => {
             if (!IsWindowVisible(hwnd)) return true;
@@ -100,18 +101,15 @@ partial class Widget {
             IntPtr mon = MonitorFromWindow(hwnd, 2);
             var mi = new MonitorInfoEx { cbSize = Marshal.SizeOf(typeof(MonitorInfoEx)) };
             bool hasInfo = mon != IntPtr.Zero && GetMonitorInfoEx(mon, ref mi);
-            if (hasInfo) {
-                // 自动隐藏的任务栏会滑出显示器边界，忽略重叠不足一半高度的收起状态。
-                int overlapY = Math.Min(r.Bottom, mi.Monitor.Bottom) - Math.Max(r.Top, mi.Monitor.Top);
-                if (overlapY < h / 2) return true;
-            }
+            bool folded = hasInfo && Math.Min(r.Bottom, mi.Monitor.Bottom) - Math.Max(r.Top, mi.Monitor.Top) < h / 2;
+            if (folded && !includeFolded) return true;
             bool primary = cls == "Shell_TrayWnd" || (hasInfo && (mi.Flags & 1) != 0);
             string key = hasInfo && !String.IsNullOrEmpty(mi.Device)
                 ? mi.Device
                 : (primary ? "PRIMARY" : ("MON_" + r.Left + "_" + r.Top));
             list.Add(new TaskbarInfo {
                 Hwnd = hwnd, Key = key, IsPrimary = primary,
-                Bounds = r, MonitorBounds = hasInfo ? mi.Monitor : r
+                Bounds = r, Folded = folded
             });
             return true;
         }, IntPtr.Zero);
@@ -237,259 +235,18 @@ partial class Widget {
         detachBtn.Visibility = barPopover ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    // Apple 风格圆角上下文菜单：无冗余左侧图标槽，圆角悬停胶囊，精致细边与柔影。
-    static ContextMenu CreateAppleMenu(bool light) {
-        var bg = Ink(light ? "#F7FBFBFD" : "#F5242529");
-        var rim = Ink(light ? "#22000000" : "#26FFFFFF");
-        var template = new ControlTemplate(typeof(ContextMenu));
-        var outer = new FrameworkElementFactory(typeof(Border));
-        outer.SetValue(Border.BackgroundProperty, bg);
-        outer.SetValue(Border.BorderBrushProperty, rim);
-        outer.SetValue(Border.BorderThicknessProperty, new Thickness(1));
-        outer.SetValue(Border.CornerRadiusProperty, new CornerRadius(10));
-        outer.SetValue(Border.PaddingProperty, new Thickness(4));
-        outer.SetValue(Border.MarginProperty, new Thickness(12, 8, 12, 14));
-        outer.SetValue(Border.SnapsToDevicePixelsProperty, true);
-        var shadow = new DropShadowEffect {
-            Color = Colors.Black, BlurRadius = 20, ShadowDepth = 4, Direction = 270,
-            Opacity = light ? 0.16 : 0.42
-        };
-        shadow.Freeze();
-        outer.SetValue(UIElement.EffectProperty, shadow);
-        var presenter = new FrameworkElementFactory(typeof(StackPanel));
-        presenter.SetValue(Panel.IsItemsHostProperty, true);
-        outer.AppendChild(presenter);
-        template.VisualTree = outer;
-
-        return new ContextMenu {
-            Template = template,
-            HasDropShadow = false,
-            Background = Brushes.Transparent,
-            BorderThickness = new Thickness(0),
-            MinWidth = 176,
-            FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI")
-        };
-    }
-
-    static MenuItem CreateAppleMenuItem(string text, bool light, bool checkable = false, bool isChecked = false, Action onClick = null) {
-        var fg = Ink(light ? "#1D1D1F" : "#F5F5F7");
-        var hover = Ink(light ? "#0F000000" : "#18FFFFFF");
-        var pressed = Ink(light ? "#18000000" : "#24FFFFFF");
-
-        var item = new MenuItem {
-            Header = text,
-            Foreground = fg,
-            FontSize = 12.5,
-            Cursor = Cursors.Hand,
-            IsCheckable = checkable,
-            IsChecked = isChecked
-        };
-
-        var tpl = new ControlTemplate(typeof(MenuItem));
-        var border = new FrameworkElementFactory(typeof(Border), "bd");
-        border.SetValue(Border.BackgroundProperty, Brushes.Transparent);
-        border.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
-        border.SetValue(Border.PaddingProperty, new Thickness(10, 6.5, 10, 6.5));
-        border.SetValue(Border.MarginProperty, new Thickness(0, 1, 0, 1));
-
-        var dock = new FrameworkElementFactory(typeof(DockPanel));
-        if (checkable) {
-            var check = new FrameworkElementFactory(typeof(TextBlock), "chk");
-            check.SetValue(DockPanel.DockProperty, Dock.Right);
-            check.SetValue(TextBlock.TextProperty, "\uE73E");
-            check.SetValue(TextBlock.FontFamilyProperty, new FontFamily("Segoe MDL2 Assets"));
-            check.SetValue(TextBlock.FontSizeProperty, 11.0);
-            check.SetValue(TextBlock.ForegroundProperty, Ink(light ? "#1D1D1F" : "#F5F5F7"));
-            check.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
-            check.SetValue(FrameworkElement.MarginProperty, new Thickness(14, 0, 0, 0));
-            check.SetValue(UIElement.OpacityProperty, isChecked ? 1.0 : 0.0);
-            dock.AppendChild(check);
-        }
-        var label = new FrameworkElementFactory(typeof(ContentPresenter));
-        label.SetValue(ContentPresenter.ContentSourceProperty, "Header");
-        label.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
-        dock.AppendChild(label);
-        border.AppendChild(dock);
-        tpl.VisualTree = border;
-
-        var hl = new Trigger { Property = MenuItem.IsHighlightedProperty, Value = true };
-        hl.Setters.Add(new Setter(Border.BackgroundProperty, hover, "bd"));
-        tpl.Triggers.Add(hl);
-
-        var pr = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-        pr.Setters.Add(new Setter(Border.BackgroundProperty, hover, "bd"));
-        tpl.Triggers.Add(pr);
-
-        var down = new MultiTrigger();
-        down.Conditions.Add(new System.Windows.Condition(MenuItem.IsHighlightedProperty, true));
-        down.Conditions.Add(new System.Windows.Condition(MenuItem.IsPressedProperty, true));
-        down.Setters.Add(new Setter(Border.BackgroundProperty, pressed, "bd"));
-        tpl.Triggers.Add(down);
-
-        item.Template = tpl;
-        if (onClick != null) item.Click += (s, e) => onClick();
-        return item;
-    }
-
-    static Separator CreateAppleSeparator(bool light) {
-        var sep = new Separator { Margin = new Thickness(8, 4, 8, 4), Height = 1 };
-        var tpl = new ControlTemplate(typeof(Separator));
-        var line = new FrameworkElementFactory(typeof(Border));
-        line.SetValue(Border.HeightProperty, 1.0);
-        line.SetValue(Border.BackgroundProperty, Ink(light ? "#16000000" : "#18FFFFFF"));
-        line.SetValue(Border.SnapsToDevicePixelsProperty, true);
-        tpl.VisualTree = line;
-        sep.Template = tpl;
-        return sep;
-    }
-
-    BarInstance BarForSender(object sender) {
-        foreach (var inst in bars.Values) {
-            if (inst.Root == sender || inst.Panel == sender) return inst;
-        }
-        return null;
-    }
-
-    // Apple Control Center 风格内嵌尺寸步进器（菜单内直接点击 − / 100% / + 实时缩放，不关闭菜单）。
-    FrameworkElement CreateScaleStepper(bool light) {
-        var fg = Ink(light ? "#1D1D1F" : "#F5F5F7");
-        var muted = Ink(light ? "#6E6E73" : "#A0A6B4");
-        var btnBg = Ink(light ? "#10000000" : "#16FFFFFF");
-        var btnHover = Ink(light ? "#1E000000" : "#26FFFFFF");
-
-        var pctText = new TextBlock {
-            Text = (int)Math.Round(uiScale * 100) + "%",
-            FontSize = 11.5, FontWeight = FontWeights.SemiBold, Foreground = fg,
-            VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center,
-            Width = 40, TextAlignment = TextAlignment.Center, Cursor = Cursors.Hand,
-            ToolTip = "点击恢复 100%"
-        };
-        Typography.SetNumeralAlignment(pctText, FontNumeralAlignment.Tabular);
-        pctText.MouseLeftButtonUp += (s, e) => {
-            e.Handled = true;
-            SetUiScale(1.0);
-            pctText.Text = (int)Math.Round(uiScale * 100) + "%";
-        };
-
-        Func<string, double, Border> makeBtn = (glyph, delta) => {
-            var b = new Border {
-                Width = 24, Height = 22, CornerRadius = new CornerRadius(5),
-                Background = btnBg, Cursor = Cursors.Hand,
-                Child = new TextBlock {
-                    Text = glyph, FontSize = 13, FontWeight = FontWeights.Medium, Foreground = fg,
-                    HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
-                }
-            };
-            b.MouseEnter += (s, e) => b.Background = btnHover;
-            b.MouseLeave += (s, e) => b.Background = btnBg;
-            b.MouseLeftButtonUp += (s, e) => {
-                e.Handled = true;
-                SetUiScale(uiScale + delta);
-                pctText.Text = (int)Math.Round(uiScale * 100) + "%";
-            };
-            return b;
-        };
-
-        var controls = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        controls.Children.Add(makeBtn("−", -0.05));
-        controls.Children.Add(pctText);
-        controls.Children.Add(makeBtn("+", 0.05));
-
-        var row = new DockPanel { Margin = new Thickness(10, 5, 8, 5) };
-        DockPanel.SetDock(controls, Dock.Right);
-        row.Children.Add(controls);
-        row.Children.Add(new TextBlock {
-            Text = "尺寸", FontSize = 12.5, Foreground = muted,
-            VerticalAlignment = VerticalAlignment.Center
-        });
-        return row;
-    }
-
-    void OpenWidgetMenu(object sender, MouseButtonEventArgs e) {
-        e.Handled = true;
-        var barInst = BarForSender(sender);
-        bool embedded = barInst != null;
-        bool light = embedded ? SystemLight() : false;
-        var menu = CreateAppleMenu(light);
-        menu.PlacementTarget = (UIElement)sender;
-        menu.Placement = embedded ? PlacementMode.Top : PlacementMode.MousePoint;
-        if (embedded) {
-            menu.VerticalOffset = -4;
-            menu.HorizontalOffset = Math.Max(-12, (barInst.Root.ActualWidth - 190) / 2);
-        }
-
-        if (embedded) {
-            menu.Items.Add(CreateAppleMenuItem(barPopover ? "收起详情卡片" : "查看完整详情", light, false, false, () =>
-                Dispatcher.BeginInvoke(new Action(() => {
-                    if (barPopover) ClosePopover(); else OpenPopover(barInst);
-                }))));
-            menu.Items.Add(CreateAppleMenuItem("返回桌面悬浮窗", light, false, false, () =>
-                Dispatcher.BeginInvoke(new Action(Reveal))));
-            menu.Items.Add(CreateAppleSeparator(light));
-            menu.Items.Add(CreateAppleMenuItem("直线进度条样式", light, true, taskbarLinear, () =>
-                Dispatcher.BeginInvoke(new Action(() => SetBarStyle(true)))));
-            menu.Items.Add(CreateAppleMenuItem("同心圆环样式", light, true, !taskbarLinear, () =>
-                Dispatcher.BeginInvoke(new Action(() => SetBarStyle(false)))));
-            menu.Items.Add(CreateAppleSeparator(light));
-            var allTrays = FindTaskbars();
-            if (!taskbarAllScreens && allTrays.Count > 1) {
-                var nextTray = allTrays.FirstOrDefault(t => t.Key != barInst.Key);
-                if (nextTray != null) {
-                    menu.Items.Add(CreateAppleMenuItem("移到另一块屏幕任务栏", light, false, false, () =>
-                        Dispatcher.BeginInvoke(new Action(() => {
-                            taskbarScreen = nextTray.Key;
-                            SavePosition(Left, Top);
-                            LocateBars();
-                        }))));
-                }
-            }
-            menu.Items.Add(CreateAppleMenuItem("所有屏幕同步显示", light, true, taskbarAllScreens, () =>
-                Dispatcher.BeginInvoke(new Action(() => SetAllScreens(!taskbarAllScreens, barInst.Key)))));
-            menu.Items.Add(CreateAppleMenuItem("恢复默认位置", light, false, false, () => {
-                barSlotsPref.Remove(barInst.Key);
-                if (barInst.IsPrimary) barPreference = null;
-                SavePosition(Left, Top);
-                LocateBars();
-            }));
-        } else {
-            menu.Items.Add(CreateAppleMenuItem("嵌入任务栏", light, false, false, () =>
-                Dispatcher.BeginInvoke(new Action(() => SetTaskbar(true)))));
-            menu.Items.Add(CreateAppleSeparator(light));
-            menu.Items.Add(CreateAppleMenuItem("贴边直线样式", light, true, dockLinear && !ringMenu.Checked, () =>
-                Dispatcher.BeginInvoke(new Action(() => SetDockStyle(true)))));
-            menu.Items.Add(CreateAppleMenuItem("贴边圆环样式", light, true, !dockLinear && !ringMenu.Checked, () =>
-                Dispatcher.BeginInvoke(new Action(() => SetDockStyle(false)))));
-            menu.Items.Add(CreateAppleSeparator(light));
-            menu.Items.Add(CreateScaleStepper(light));
-            menu.Items.Add(CreateAppleSeparator(light));
-            menu.Items.Add(CreateAppleMenuItem(passMenu.Checked ? "取消钉住" : "钉住并穿透", light, false, false, () =>
-                Dispatcher.BeginInvoke(new Action(TogglePass))));
-            menu.Items.Add(CreateAppleMenuItem("钉住时鼠标靠近渐隐", light, true, peekMenu.Checked, () =>
-                Dispatcher.BeginInvoke(new Action(() => {
-                    peekMenu.Checked = !peekMenu.Checked;
-                    SyncPeek();
-                    SavePosition(Left, Top);
-                }))));
-        }
-        menu.Items.Add(CreateAppleSeparator(light));
-        menu.Items.Add(CreateAppleMenuItem("隐藏到托盘", light, false, false, () =>
-            Dispatcher.BeginInvoke(new Action(ToggleVisibility))));
-        menu.IsOpen = true;
-    }
-
     void OnDisplaySettingsChanged(object sender, EventArgs e) {
         Dispatcher.BeginInvoke(new Action(() => {
-            if (taskbarMenu.Checked && !barHidden) LocateBars();
+            if (embedded && !barHidden) LocateBars();
+            else if (!embedded && !pressing && !dragging) {
+                CancelSlide();
+                UpdateView();
+            }
         }));
     }
 
     void InitTaskbar(bool restore) {
-        allScreensMenu.Checked = taskbarAllScreens;
-        allScreensMenu.Click += (s, e) => SetAllScreens(!taskbarAllScreens, null);
-        barStyleMenu.Checked = taskbarLinear;
-        barStyleMenu.Click += (s, e) => SetBarStyle(!taskbarLinear);
-        barTimer.Tick += (s, e) => LocateBars();
-        taskbarMenu.Click += (s, e) => SetTaskbar(!taskbarMenu.Checked);
+        barTimer.Tick += (s, e) => { if (!probing) LocateBars(); };
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
         if (restore) Loaded += (s, e) => SetTaskbar(true);
         Closed += (s, e) => {
@@ -502,9 +259,8 @@ partial class Widget {
     void SetBarStyle(bool linear) {
         if (taskbarLinear == linear) return;
         taskbarLinear = linear;
-        barStyleMenu.Checked = linear;
         SavePosition(Left, Top);
-        if (taskbarMenu.Checked && !barHidden) {
+        if (embedded && !barHidden) {
             foreach (var inst in bars.Values) inst.LastRenderKey = null;
             LocateBars();
             RenderBars();
@@ -513,22 +269,19 @@ partial class Widget {
 
     void SetAllScreens(bool enabled, string keepScreen) {
         taskbarAllScreens = enabled;
-        allScreensMenu.Checked = enabled;
         if (!enabled && !String.IsNullOrEmpty(keepScreen)) taskbarScreen = keepScreen;
         SavePosition(Left, Top);
-        if (taskbarMenu.Checked && !barHidden) LocateBars();
+        if (embedded && !barHidden) LocateBars();
     }
 
     void SetTaskbar(bool enabled) {
-        if (enabled && passMenu.Checked) TogglePass();
-        if (passMenu.Checked) return;
-        if (!enabled && barPopover) {
-            barPopover = false;
-            popoverOwner = null;
-            UpdateCardAction();
-        }
-        taskbarMenu.Checked = enabled;
-        passMenu.Enabled = ringMenu.Enabled = dockStyleMenu.Enabled = topMenu.Enabled = !enabled;
+        if (embedded == enabled) return;
+        missedProbes = 0;
+        waitingForSpace = false;
+        if (enabled && clickThrough) TogglePass();
+        if (clickThrough) return;
+        if (!enabled && barPopover) ClosePopover();
+        embedded = enabled;
         barHidden = false;
         if (enabled) {
             FinishSlide();
@@ -554,7 +307,7 @@ partial class Widget {
     }
 
     void ToggleVisibility() {
-        if (!taskbarMenu.Checked) { if (IsVisible) Hide(); else Show(); return; }
+        if (!embedded) { if (IsVisible) Hide(); else Show(); return; }
         barHidden = !barHidden;
         if (barHidden) {
             ClosePopover();
@@ -572,7 +325,6 @@ partial class Widget {
         if (popoverOwner == inst) ClosePopover();
         if (inst.Root != null && inst.Root.IsMouseCaptured) inst.Root.ReleaseMouseCapture();
         inst.Root = null;
-        inst.Panel = null;
         if (inst.Source != null) {
             try { inst.Source.Dispose(); } catch (Exception) { }
             inst.Source = null;
@@ -587,7 +339,7 @@ partial class Widget {
 
     // 单击任务栏额度条：在该屏幕的任务栏正上方平滑展开磨砂玻璃详情卡片（点外部或 Esc 自动收起，不脱离任务栏）。
     void OpenPopover(BarInstance inst) {
-        if (inst == null || !taskbarMenu.Checked) return;
+        if (inst == null || inst.Root == null || !embedded || barHidden) return;
         if (barPopover && popoverOwner == inst && IsVisible) {
             ClosePopover();
             return;
@@ -598,41 +350,35 @@ partial class Widget {
             savedDesktopTop = Top;
             hasSavedDesktopPos = true;
         }
+        if (popoverOwner != null) ToolTipService.SetIsEnabled(popoverOwner.Root, true);
         barPopover = true;
         popoverOwner = inst;
+        ToolTipService.SetIsEnabled(inst.Root, false);
         UpdateCardAction();
         CancelSlide();
-        Width = Math.Round(CardWidth * uiScale);
-        card.Padding = ScaleThickness(new Thickness(15, 15, 15, 15), uiScale);
-        Content = card;
-        UpdateLayout();
-        PaintSurface((Border)Content, 30 * uiScale);
-        PositionPopover();
-        double finalTop = Top;
+        UpdateView();
         Topmost = true;
-        if (SystemParameters.ClientAreaAnimation) {
-            Opacity = 0;
-            Show();
-            PlaceGlass();
-            Activate();
-            double startTop = finalTop + 10;
-            SetPosition(Left, startTop);
+        bool animate = SystemParameters.ClientAreaAnimation;
+        Opacity = animate ? 0 : 1;
+        Show();
+        UpdateLayout();
+        PositionPopover();
+        Activate();
+        if (animate) {
+            double finalTop = Top;
+            SetPosition(Left, finalTop + 10);
             SlideTo(Left, finalTop);
             BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(165)) {
                 EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
                 FillBehavior = FillBehavior.Stop
             });
             Opacity = 1;
-        } else {
-            Opacity = 1;
-            Show();
-            PlaceGlass();
-            Activate();
         }
     }
 
     void PositionPopover() {
         if (!barPopover || popoverOwner == null) return;
+        CancelSlide();
         var source = PresentationSource.FromVisual(this);
         double sx = 1, sy = 1;
         if (source != null) {
@@ -654,6 +400,7 @@ partial class Widget {
 
     void ClosePopover() {
         if (!barPopover) return;
+        ToolTipService.SetIsEnabled(popoverOwner.Root, true);
         barPopover = false;
         popoverOwner = null;
         popoverClosedAt = DateTime.UtcNow;
@@ -670,9 +417,8 @@ partial class Widget {
         popoverOwner = null;
         hasSavedDesktopPos = false;
         UpdateCardAction();
-        if (taskbarMenu.Checked) {
-            taskbarMenu.Checked = false;
-            passMenu.Enabled = ringMenu.Enabled = dockStyleMenu.Enabled = topMenu.Enabled = true;
+        if (embedded) {
+            embedded = false;
             barTimer.Stop();
             RemoveAllBars();
             edge = "";
@@ -689,8 +435,7 @@ partial class Widget {
         popoverOwner = null;
         hasSavedDesktopPos = false;
         UpdateCardAction();
-        taskbarMenu.Checked = false;
-        passMenu.Enabled = ringMenu.Enabled = dockStyleMenu.Enabled = topMenu.Enabled = true;
+        embedded = false;
         barTimer.Stop();
         RemoveAllBars();
         edge = "";
@@ -717,10 +462,11 @@ partial class Widget {
     }
 
     // UI Automation 返回物理屏幕坐标。同时检查相邻按钮之间以及最后一个按钮到任务栏右缘的尾段空位。
-    static Rect[] FreeSlots(IntPtr parent, NativeRect r, double scale) {
-        int height = r.Bottom - r.Top;
-        if (r.Right - r.Left <= height || height < 28 * scale) return null;
-        var frame = AutomationElement.FromHandle(parent).FindFirst(TreeScope.Descendants,
+    const double MinBarWidth = 48;
+    static Rect[] FreeSlots(TaskbarInfo tb, double scale) {
+        var r = tb.Bounds;
+        if (r.Bottom - r.Top < 28 * scale) return null;
+        var frame = AutomationElement.FromHandle(tb.Hwnd).FindFirst(TreeScope.Descendants,
             new PropertyCondition(AutomationElement.AutomationIdProperty, "TaskbarFrame"));
         if (frame == null) return null;
         var buttons = new List<Rect>();
@@ -730,16 +476,32 @@ partial class Widget {
         using (request.Activate()) {
             foreach (AutomationElement item in frame.FindAll(TreeScope.Children, System.Windows.Automation.Condition.TrueCondition)) {
                 var b = item.Cached.BoundingRectangle;
-                if (b.IsEmpty || b.Width <= 0 || b.Right <= r.Left || b.Left >= r.Right) continue;
+                if (b.IsEmpty || b.Width <= 0 || b.Height <= 0 || b.Right <= r.Left || b.Left >= r.Right ||
+                    b.Bottom <= r.Top || b.Top >= r.Bottom) continue;
+                if (item.Cached.AutomationId == "StartButton") tb.StartX = b.Left - r.Left;
                 buttons.Add(b);
             }
         }
         if (buttons.Count == 0) return null;
+        // 居中图标被挤到最左端也不能据此判成左对齐，否则只剩右侧空位时会跳边。
+        tb.LeftAligned = Equals(Registry.GetValue(
+            @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarAl", 1), 0);
+        // 通知区展开时，子按钮的 UIA 快照可能还没跟上。整个托盘窗口都要避开。
+        var trayWindow = FindWindowEx(tb.Hwnd, IntPtr.Zero, "TrayNotifyWnd", null);
+        NativeRect trayRect;
+        if (trayWindow != IntPtr.Zero && IsWindowVisible(trayWindow) && GetWindowRect(trayWindow, out trayRect) &&
+            trayRect.Right > trayRect.Left && trayRect.Bottom > r.Top && trayRect.Top < r.Bottom)
+            buttons.Add(new Rect(trayRect.Left, r.Top, trayRect.Right - trayRect.Left, r.Bottom - r.Top));
+        return GapsBetween(buttons, r, scale);
+    }
+
+    static Rect[] GapsBetween(List<Rect> buttons, NativeRect r, double scale) {
+        int height = r.Bottom - r.Top;
         buttons.Sort((a, b) => a.Left.CompareTo(b.Left));
         var slots = new List<Rect>();
         int inset = (int)Math.Ceiling(6 * scale);
         int left = r.Left + inset;
-        double minSlot = 118 * scale;
+        double minSlot = MinBarWidth * scale;
         foreach (var b in buttons) {
             int width = (int)Math.Floor(b.Left) - inset - left;
             if (width >= minSlot) slots.Add(new Rect(left - r.Left, 0, width, height));
@@ -771,78 +533,75 @@ partial class Widget {
         return Math.Ceiling(Clamp(48 + textW, 124, 166));
     }
 
-    // 统一测算可显示账号数、单卡宽度、溢出徽标与总宽度，使窗口尺寸与渲染内容严格对齐。
-    static void BarLayout(double availDip, Account[] accounts, int pageOffset, bool linear, out int count, out double[] widths, out bool overflow, out double totalDip) {
-        const double padDip = 6;
-        double minItem = linear ? 116 : 124;
-        const double badgeDip = 26;
-        int n = accounts == null ? 0 : accounts.Length;
-        if (n <= 0) {
-            count = 0; widths = new double[0]; overflow = false;
-            totalDip = Math.Min(availDip, 96);
-            return;
+    // 两侧各 1 DIP 边框、3 DIP 内边距。分隔线和页码也参与预算。
+    const int BarPadding = 8;
+    static int MinAccountWidth(bool linear) { return linear ? 128 : 136; }
+    static int BadgeWidth(int n) { return 20 + 12 * n.ToString().Length; }
+
+    static double BarLayout(double available, Account[] accounts, int pageOffset, bool linear,
+        out double[] widths, out int badge) {
+        double usable = Math.Max(0, Math.Floor(available) - BarPadding);
+        int n = accounts.Length;
+        badge = 0;
+        if (n == 0) {
+            widths = new double[0];
+            return Math.Min(available, 96);
         }
-        double usable = Math.Max(0, availDip - padDip);
-        int maxFit = Math.Max(1, Math.Min(n, (int)Math.Floor(usable / minItem)));
-        overflow = maxFit < n;
-        if (overflow && maxFit > 1 && maxFit * minItem + badgeDip > usable) {
-            maxFit--;
+        int min = MinAccountWidth(linear);
+        int count = Math.Min(n, (int)((usable + 1) / (min + 1)));
+        if (count < n) {
+            int reserve = BadgeWidth(n);
+            if (n > 1 && usable >= 72 + reserve) badge = reserve;
+            count = Math.Max(1, (int)((usable - badge + 1) / (min + 1)));
         }
-        count = maxFit;
         int start = Math.Max(0, Math.Min(pageOffset, n - count));
-        double budget = Math.Max(minItem, usable - (overflow ? badgeDip : 0) - Math.Max(0, count - 1));
+        double budget = usable - badge - (count - 1);
         widths = new double[count];
         double sum = 0;
         for (int i = 0; i < count; i++) {
-            widths[i] = NaturalAccountWidth(accounts[start + i], linear);
+            widths[i] = Math.Max(min, NaturalAccountWidth(accounts[start + i], linear));
             sum += widths[i];
         }
-        if (sum > budget && sum > 0) {
-            double excess = sum - budget;
-            // 按超出下限的余量按比例微收，优先保证所有账号完整不裁切。
-            double slack = 0;
-            for (int i = 0; i < count; i++) slack += Math.Max(0, widths[i] - minItem);
-            if (slack > 0) {
+        if (sum > budget) {
+            if (count == 1) widths[0] = budget;
+            else {
+                double slack = sum - count * min;
+                double remaining = budget - count * min;
                 for (int i = 0; i < count; i++) {
-                    double s = Math.Max(0, widths[i] - minItem);
-                    widths[i] = Math.Floor(widths[i] - excess * (s / slack));
+                    double extra = widths[i] - min;
+                    double used = slack > 0 ? Math.Round(remaining * extra / slack) : 0;
+                    widths[i] = min + used;
+                    remaining -= used;
+                    slack -= extra;
                 }
-            } else {
-                double eq = Math.Floor(budget / count);
-                for (int i = 0; i < count; i++) widths[i] = eq;
             }
         }
-        double content = widths.Sum() + Math.Max(0, count - 1) + (overflow ? badgeDip : 0) + padDip;
-        totalDip = Math.Min(availDip, Math.Ceiling(content));
+        return BarPadding + widths.Sum() + count - 1 + badge;
     }
 
-    // 用任务栏宽度的比例记住首选中心。未设偏好时优先选择能展示最多账号且最宽敞的空位。
-    Rect FitBar(Rect[] slots, double? center, Account[] accounts, double scale) {
+    // 被动刷新只在原侧收缩或展开。居中任务栏以「开始」按钮区分两侧，左对齐时只有一个应用区后的空位。
+    static Rect PreferredGap(TaskbarInfo tb, double? center) {
+        double middle = (tb.Bounds.Right - tb.Bounds.Left) / 2.0;
+        bool wantLeft = !tb.LeftAligned && (!center.HasValue || center.Value < middle);
         Rect best = Rect.Empty;
-        double bestScore = double.PositiveInfinity;
-        int bestCount = -1;
-        double bestGapWidth = -1;
-        foreach (var gap in slots) {
-            int count; double[] widths; bool overflow; double totalDip;
-            BarLayout(gap.Width / scale, accounts, 0, taskbarLinear, out count, out widths, out overflow, out totalDip);
-            double width = Math.Min(gap.Width, Math.Ceiling(totalDip * scale));
-            double target = center ?? (gap.Left + gap.Right) / 2;
-            double x = Clamp(Math.Round(target - width / 2), gap.Left, gap.Right - width);
-            if (!center.HasValue) {
-                if (count > bestCount || (count == bestCount && gap.Width > bestGapWidth)) {
-                    bestCount = count;
-                    bestGapWidth = gap.Width;
-                    best = new Rect(x, 0, width, gap.Height);
-                }
-            } else {
-                double distance = Math.Abs(x + width / 2 - target);
-                if (distance < bestScore) {
-                    bestScore = distance;
-                    best = new Rect(x, 0, width, gap.Height);
-                }
-            }
+        double score = double.PositiveInfinity;
+        foreach (var gap in tb.Gaps) {
+            bool left = !tb.LeftAligned && (tb.StartX.HasValue ? gap.Right <= tb.StartX : gap.Left + gap.Width / 2 < middle);
+            if (left != wantLeft) continue;
+            double distance = center.HasValue ? Math.Abs(Clamp(center.Value, gap.Left, gap.Right) - center.Value) : -gap.Width;
+            if (distance < score) { score = distance; best = gap; }
         }
         return best;
+    }
+
+    Rect FitBar(Rect gap, double? center, double scale) {
+        if (gap.IsEmpty) return Rect.Empty;
+        double[] widths; int badge;
+        double dip = BarLayout(gap.Width / scale, visible, 0, taskbarLinear, out widths, out badge);
+        double width = Math.Min(gap.Width, Math.Ceiling(dip * scale));
+        double target = center ?? (gap.Left + gap.Right) / 2;
+        double x = Clamp(Math.Round(target - width / 2), gap.Left, gap.Right - width);
+        return new Rect(x, 0, width, gap.Height);
     }
 
     double? PreferenceFor(string key, bool isPrimary) {
@@ -938,15 +697,23 @@ partial class Widget {
         TextOptions.SetTextRenderingMode(root, TextRenderingMode.Grayscale);
         inst.Root = root;
         inst.Source.RootVisual = root;
+        root.Background = Brushes.Transparent;
+        root.MouseEnter += (s, e) => { inst.Hovered = true; AnimateBarChrome(inst); };
+        root.MouseLeave += (s, e) => { inst.Hovered = false; AnimateBarChrome(inst); };
+        ToolTipService.SetInitialShowDelay(root, 360);
+        ToolTipService.SetBetweenShowDelay(root, 0);
+        ToolTipService.SetShowDuration(root, 15000);
 
         root.MouseLeftButtonDown += (s, e) => {
             CursorPoint p;
             if (!GetCursorPos(out p) || !root.CaptureMouse()) return;
             inst.DownX = p.X;
+            inst.DownY = p.Y;
+            ToolTipService.SetIsEnabled(root, false);
             inst.GrabOffset = inst.DownX - inst.Bounds.Left - (int)(inst.Slot.X + inst.Slot.Width / 2);
             inst.Pressing = true;
             inst.Moving = false;
-            AnimateBarPress(inst, 0.975);
+            AnimateBarPress(inst, 0.96);
         };
         root.MouseMove += (s, e) => {
             CursorPoint p;
@@ -954,7 +721,7 @@ partial class Widget {
             double scale = inst.Source.CompositionTarget != null ? inst.Source.CompositionTarget.TransformToDevice.M11 : inst.Scale;
             if (!inst.Moving) {
                 if (Math.Abs(p.X - inst.DownX) < SystemParameters.MinimumHorizontalDragDistance * scale &&
-                    inst.Bounds.Top - p.Y < 28 * scale) return;
+                    Math.Abs(p.Y - inst.DownY) < SystemParameters.MinimumVerticalDragDistance * scale) return;
                 inst.Moving = true;
                 inst.Pressing = false;
                 AnimateBarPress(inst, 1.0);
@@ -981,13 +748,21 @@ partial class Widget {
                 }
             }
             if (inst.Gaps != null && inst.Gaps.Length > 0) {
-                var next = FitBar(inst.Gaps, p.X - inst.Bounds.Left - inst.GrabOffset, visible, scale);
+                double center = p.X - inst.Bounds.Left - inst.GrabOffset;
+                Rect nearest = Rect.Empty;
+                double distance = double.PositiveInfinity;
+                foreach (var gap in inst.Gaps) {
+                    double d = Math.Abs(center - Clamp(center, gap.Left, gap.Right));
+                    if (d < distance) { nearest = gap; distance = d; }
+                }
+                var next = FitBar(nearest, center, scale);
                 if (!next.IsEmpty && next != inst.Slot) MoveBar(inst, next);
             }
         };
         root.LostMouseCapture += (s, e) => {
             if (e.OriginalSource != s || s != root) return;
             root.Cursor = Cursors.Hand;
+            ToolTipService.SetIsEnabled(root, popoverOwner != inst);
             bool wasMoving = inst.Moving;
             inst.Moving = false;
             inst.Pressing = false;
@@ -1001,21 +776,15 @@ partial class Widget {
         };
         root.MouseLeftButtonUp += (s, e) => {
             if (s != root || !root.IsMouseCaptured) return;
-            bool click = !inst.Moving;
+            bool click = !inst.Moving && new Rect(root.RenderSize).Contains(e.GetPosition(root));
             inst.Pressing = false;
             AnimateBarPress(inst, 1.0);
             root.ReleaseMouseCapture();
             if (click) Dispatcher.BeginInvoke(new Action(() => OpenPopover(inst)));
         };
         root.MouseWheel += (s, e) => {
-            if (visible.Length <= 1) return;
-            var size = inst.Source.CompositionTarget != null
-                ? inst.Source.CompositionTarget.TransformFromDevice.Transform(new Point(inst.Slot.Width, inst.Slot.Height))
-                : new Point(inst.Slot.Width / inst.Scale, inst.Slot.Height / inst.Scale);
-            int count; double[] widths; bool overflow; double totalDip;
-            BarLayout(size.X, visible, inst.PageOffset, taskbarLinear, out count, out widths, out overflow, out totalDip);
-            if (!overflow) return;
-            int maxOffset = Math.Max(0, visible.Length - count);
+            if (inst.Pressing || inst.Moving || visible.Length <= inst.VisibleCount || e.Delta == 0) return;
+            int maxOffset = visible.Length - inst.VisibleCount;
             int next = e.Delta < 0
                 ? (inst.PageOffset >= maxOffset ? 0 : inst.PageOffset + 1)
                 : (inst.PageOffset <= 0 ? maxOffset : inst.PageOffset - 1);
@@ -1025,14 +794,15 @@ partial class Widget {
             }
             e.Handled = true;
         };
-        root.MouseRightButtonUp += OpenWidgetMenu;
+        root.MouseRightButtonUp += (s,e) => { e.Handled = true; OpenWidgetMenu(inst, false); };
     }
 
     async void LocateBars() {
-        if (probing) return;
+        if (!barTimer.IsEnabled || AnyBarDragging()) return;
+        if (probing) { probePending = true; return; }
         probing = true;
         try {
-            var allTrays = FindTaskbars();
+            var allTrays = FindTaskbars(true);
             var targets = new List<TaskbarInfo>();
             if (taskbarAllScreens) {
                 targets.AddRange(allTrays);
@@ -1044,13 +814,12 @@ partial class Widget {
             }
 
             double defaultScale = ToDevice(new Point(1, 1)).X;
-            var probes = new Dictionary<IntPtr, Rect[]>();
             if (targets.Count > 0) {
                 await Task.Run(() => {
                     foreach (var tb in targets) {
+                        if (tb.Folded) continue;
                         try {
-                            var slots = FreeSlots(tb.Hwnd, tb.Bounds, defaultScale);
-                            if (slots != null && slots.Length > 0) probes[tb.Hwnd] = slots;
+                            tb.Gaps = FreeSlots(tb, defaultScale);
                         } catch (ElementNotAvailableException) { }
                         catch (ArgumentException) { }
                         catch (COMException) { }
@@ -1058,63 +827,61 @@ partial class Widget {
                     }
                 });
             }
-            if (!barTimer.IsEnabled) return;
+            if (!barTimer.IsEnabled || AnyBarDragging() || probePending) return;
 
             bool light = SystemLight();
             bool themeChanged = light != lightBar;
             lightBar = light;
 
-            var alive = new HashSet<IntPtr>(probes.Keys);
+            var alive = new HashSet<IntPtr>(targets.Select(t => t.Hwnd));
             foreach (var staleHwnd in bars.Keys.Where(h => !alive.Contains(h)).ToArray()) {
                 RemoveBar(bars[staleHwnd]);
             }
 
             foreach (var tb in targets) {
-                Rect[] available;
-                if (!probes.TryGetValue(tb.Hwnd, out available) || available == null || available.Length == 0) continue;
-
                 BarInstance inst;
                 bool exists = bars.TryGetValue(tb.Hwnd, out inst) &&
                     inst.Source != null && !inst.Source.IsDisposed && inst.Source.Handle != IntPtr.Zero;
 
+                if (tb.Folded || tb.Gaps == null) {
+                    if (inst != null && (!exists || tb.Folded)) RemoveBar(inst);
+                    continue;
+                }
                 double scale = exists && inst.Source.CompositionTarget != null
                     ? inst.Source.CompositionTarget.TransformToDevice.M11 : defaultScale;
                 double? prefRatio = PreferenceFor(tb.Key, tb.IsPrimary);
                 double? center = prefRatio.HasValue ? prefRatio.Value * (tb.Bounds.Right - tb.Bounds.Left) : (double?)null;
 
+                var slot = FitBar(PreferredGap(tb, center), center, scale);
+                if (slot.IsEmpty) { RemoveBar(inst); continue; }
                 if (exists) {
+                    bool moved = inst.Bounds.Left != tb.Bounds.Left || inst.Bounds.Top != tb.Bounds.Top;
                     inst.Key = tb.Key;
                     inst.IsPrimary = tb.IsPrimary;
                     inst.Bounds = tb.Bounds;
-                    inst.Gaps = available;
+                    inst.Gaps = tb.Gaps;
                     inst.Scale = scale;
-                    var slot = inst.Moving
-                        ? FitBar(available, inst.Slot.X + inst.Slot.Width / 2, visible, scale)
-                        : FitBar(available, center, visible, scale);
-                    if (slot.IsEmpty) { RemoveBar(inst); continue; }
                     bool resize = Math.Abs(slot.Width - inst.Slot.Width) >= 1 || Math.Abs(slot.Height - inst.Slot.Height) >= 1;
-                    if (slot != inst.Slot) MoveBar(inst, slot);
+                    if (slot != inst.Slot || moved) MoveBar(inst, slot);
                     else SetWindowPos(inst.Source.Handle, IntPtr.Zero, 0, 0, 0, 0, 0x13);
                     if (themeChanged && !resize) RenderBar(inst, true);
                     continue;
                 }
 
                 if (inst != null) RemoveBar(inst);
-                var initSlot = FitBar(available, center, visible, scale);
-                if (initSlot.IsEmpty) continue;
                 try {
                     var source = new HwndSource(new HwndSourceParameters("Magpie Quota") {
                         ParentWindow = tb.Hwnd,
                         WindowStyle = 0x50000000, // WS_CHILD | WS_VISIBLE
                         ExtendedWindowStyle = 0x08000000, // WS_EX_NOACTIVATE
                         UsesPerPixelTransparency = true,
-                        PositionX = (int)initSlot.X, PositionY = 0,
-                        Width = (int)initSlot.Width, Height = (int)initSlot.Height
+                        PositionX = (int)slot.X, PositionY = 0,
+                        Width = (int)slot.Width, Height = (int)slot.Height
                     });
                     inst = new BarInstance {
                         ParentHwnd = tb.Hwnd, Key = tb.Key, IsPrimary = tb.IsPrimary,
                         Scale = source.CompositionTarget != null ? source.CompositionTarget.TransformToDevice.M11 : defaultScale,
-                        Bounds = tb.Bounds, Gaps = available, Slot = initSlot, Source = source
+                        Bounds = tb.Bounds, Gaps = tb.Gaps, Slot = slot, Source = source
                     };
                     bars[tb.Hwnd] = inst;
                     InitBarInput(inst);
@@ -1125,19 +892,33 @@ partial class Widget {
                 }
             }
 
-            if (bars.Count > 0) {
+            // 区分真实拥挤、自动隐藏和 Explorer 暂时无法读取。空位恢复后沿用原屏幕和位置。
+            bool hasLayout = targets.Any(t => t.Gaps != null);
+            if (hasLayout || targets.Any(t => t.Folded)) {
+                missedProbes = 0;
                 if (!barPopover && IsVisible) Hide();
-                return;
+                if (bars.Count > 0) waitingForSpace = false;
+                else if (hasLayout && !waitingForSpace) {
+                    waitingForSpace = true;
+                    tray.ShowBalloonTip(3000, "额度悬浮窗", "原位置空间不足，空位恢复后会自动显示。可在托盘取消嵌入任务栏。", Forms.ToolTipIcon.Info);
+                }
+            } else if (++missedProbes >= 3) {
+                SetTaskbar(false);
+                tray.ShowBalloonTip(3000, "额度悬浮窗", "无法读取任务栏布局，已恢复桌面显示。", Forms.ToolTipIcon.Info);
             }
-            SetTaskbar(false);
-            tray.ShowBalloonTip(3000, "额度悬浮窗", "未找到可用的任务栏空位，已恢复桌面显示。", Forms.ToolTipIcon.Info);
-        } finally { probing = false; }
+        } finally {
+            probing = false;
+            if (probePending) {
+                probePending = false;
+                LocateBars();
+            }
+        }
     }
 
     // ─── Apple Battery / Health 第一性语义色板：单一健康色阶（翡翠绿 / 明亮琥珀橙 / 鲜明绯红）───
     // 不再用无意义的青/蓝撞色，也不再使用灰暗无生气的纯灰；一眼即可分辨“充裕 / 偏低 / 告急”。
     bool IsStaleAccount(Account a) {
-        if (status.Text.StartsWith("离线")) return true;
+        if (status.Text != "缓存读数") return true;
         DateTimeOffset read;
         return !DateTimeOffset.TryParse(a.readAt, out read) || DateTimeOffset.Now - read > TimeSpan.FromMinutes(30);
     }
@@ -1228,7 +1009,7 @@ partial class Widget {
             track.Child = new Border {
                 Width = 4, Height = 4,
                 CornerRadius = new CornerRadius(2),
-                Background = Ink(light ? "#E11D48" : "#FF453A"),
+                Background = Ink(BarArcColor(w, true, light, stale)),
                 HorizontalAlignment = HorizontalAlignment.Left
             };
         }
@@ -1294,7 +1075,7 @@ partial class Widget {
             stack.Children.Add(new Border {
                 Height = 4, Margin = new Thickness(0, 3, 0, 0),
                 CornerRadius = new CornerRadius(2),
-                Background = Ink(light ? "#2816A34A" : "#3030D158")
+                Background = Ink(stale ? (light ? "#18000000" : "#22FFFFFF") : (light ? "#2816A34A" : "#3030D158"))
             });
         } else {
             int cols = Math.Min(2, periods.Length);
@@ -1337,6 +1118,34 @@ partial class Widget {
             Child = stack,
             Background = Brushes.Transparent
         };
+    }
+
+    // 空位只能放一个读数时，显示当前账号剩余最少的周期；完整信息仍可悬停或单击查看。
+    FrameworkElement CompactAccount(Account a, double width, bool light, int page, bool showPage) {
+        Period lowest = null;
+        foreach (var w in Windows(a)) {
+            if (w.LeftPercent.HasValue && (lowest == null || w.LeftPercent < lowest.LeftPercent)) lowest = w;
+        }
+        bool stale = IsStaleAccount(a);
+        string muted = light ? "#595F69" : "#C7C7CC";
+        string value = lowest != null ? Percent(lowest) : a.balance ?? "—";
+        string color = lowest != null ? BarValueColor(lowest, light, stale) : stale ? muted : light ? "#111318" : "#F5F7FA";
+        var stack = new StackPanel { Width = width, VerticalAlignment = VerticalAlignment.Center };
+        string name = showPage ? (page + 1) + "/" + visible.Length : a.name ?? a.provider;
+        var header = Label(name, 10, muted);
+        header.TextAlignment = TextAlignment.Center;
+        header.LineHeight = 12;
+        header.LineStackingStrategy = LineStackingStrategy.BlockLineHeight;
+        stack.Children.Add(header);
+        if (lowest != null && width >= 72 && !String.IsNullOrEmpty(lowest.name) && ShortName(lowest.name).Length <= 3)
+            value = ShortName(lowest.name) + "  " + value;
+        var number = Label(value, 11, color);
+        number.TextAlignment = TextAlignment.Center;
+        number.FontWeight = FontWeights.SemiBold;
+        number.LineHeight = 14;
+        number.LineStackingStrategy = LineStackingStrategy.BlockLineHeight;
+        stack.Children.Add(number);
+        return stack;
     }
 
     FrameworkElement BarAccount(Account a, double width, double height, bool light) {
@@ -1578,9 +1387,10 @@ partial class Widget {
             ? inst.Source.CompositionTarget.TransformFromDevice.Transform(new Point(inst.Slot.Width, inst.Slot.Height))
             : new Point(inst.Slot.Width / inst.Scale, inst.Slot.Height / inst.Scale);
 
-        int count; double[] widths; bool overflow; double totalDip;
-        BarLayout(size.X, visible, inst.PageOffset, taskbarLinear, out count, out widths, out overflow, out totalDip);
-        int maxOffset = Math.Max(0, visible.Length - count);
+        double[] widths; int badgeWidth;
+        BarLayout(size.X, visible, inst.PageOffset, taskbarLinear, out widths, out badgeWidth);
+        int count = inst.VisibleCount = widths.Length;
+        int maxOffset = visible.Length - count;
         if (inst.PageOffset > maxOffset) inst.PageOffset = maxOffset;
 
         string key = (lightBar ? "L|" : "D|") + (taskbarLinear ? "B|" : "R|") +
@@ -1589,21 +1399,17 @@ partial class Widget {
         if (!force && inst.LastRenderKey == key) return;
         inst.LastRenderKey = key;
 
-        double height = Math.Max(32, Math.Min(42, size.Y - 6));
+        double height = Math.Min(size.Y, Math.Max(37, Math.Min(42, size.Y - 6)));
         var strip = new StackPanel {
             Orientation = Orientation.Horizontal,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center
         };
 
-        var dividerInk = FeatheredDivider(lightBar);
+        var dividerInk = count > 1 ? FeatheredDivider(lightBar) : null;
         if (visible.Length == 0) {
-            strip.Children.Add(new Border {
-                Padding = new Thickness(10, 0, 10, 0),
-                VerticalAlignment = VerticalAlignment.Center,
-                Child = Label(status.Text.StartsWith("离线") ? "额度离线" : "暂无额度", 11.5,
-                    lightBar ? "#5A5A60" : "#9A9AA2")
-            });
+            string empty = availableAccounts.Length > 0 ? "已隐藏" : status.Text.StartsWith("离线") ? "离线" : status.Text.StartsWith("正在") ? "读取中" : "无额度";
+            strip.Children.Add(Label(empty, 11.5, lightBar ? "#5A5A60" : "#C7C7CC"));
         } else {
             for (int i = 0; i < count && inst.PageOffset + i < visible.Length; i++) {
                 if (i > 0) {
@@ -1614,21 +1420,26 @@ partial class Widget {
                         SnapsToDevicePixels = true
                     });
                 }
-                strip.Children.Add(BarAccount(visible[inst.PageOffset + i], widths[i], height, lightBar));
+                int index = inst.PageOffset + i;
+                bool compact = widths[i] < MinAccountWidth(taskbarLinear) || (taskbarLinear && height < 37);
+                strip.Children.Add(compact ? CompactAccount(visible[index], widths[i], lightBar, index, maxOffset > 0 && badgeWidth == 0)
+                    : BarAccount(visible[index], widths[i], height - 2, lightBar));
             }
-            if (overflow) {
+            if (badgeWidth > 0) {
                 int hiddenCount = visible.Length - count;
                 string badgeText = inst.PageOffset > 0
                     ? (inst.PageOffset + 1) + "/" + (maxOffset + 1)
                     : "+" + hiddenCount;
                 var badge = new Border {
                     CornerRadius = new CornerRadius(9),
-                    Padding = new Thickness(5.5, 2, 5.5, 2),
+                    Width = badgeWidth - 6,
+                    Padding = new Thickness(0, 2, 0, 2),
                     Margin = new Thickness(2, 0, 4, 0),
                     VerticalAlignment = VerticalAlignment.Center,
                     Background = Ink(lightBar ? "#10000000" : "#16FFFFFF"),
                     Child = new TextBlock {
                         Text = badgeText,
+                        TextAlignment = TextAlignment.Center,
                         FontSize = 10,
                         FontWeight = FontWeights.SemiBold,
                         Foreground = Ink(lightBar ? "#515154" : "#C7C7CC"),
@@ -1660,6 +1471,7 @@ partial class Widget {
 
         var panel = new Border {
             Child = contentHost,
+            Width = Math.Floor(size.X),
             Background = LiquidGlassFill(lightBar, false),
             BorderBrush = LiquidGlassRim(lightBar, false),
             BorderThickness = new Thickness(1),
@@ -1671,14 +1483,14 @@ partial class Widget {
             RenderTransform = inst.PressScale,
             SnapsToDevicePixels = true
         };
-        panel.MouseEnter += (s, e) => { inst.Hovered = true; AnimateBarChrome(inst); };
-        panel.MouseLeave += (s, e) => { inst.Hovered = false; AnimateBarChrome(inst); };
-        panel.ToolTip = BuildBarToolTip(lightBar, overflow);
-        ToolTipService.SetInitialShowDelay(panel, 360);
-        ToolTipService.SetBetweenShowDelay(panel, 0);
-        ToolTipService.SetShowDuration(panel, 15000);
+        bool overflow = maxOffset > 0;
+        if (inst.Root.ToolTip == null || inst.TipView != lastView || inst.TipLight != lightBar || inst.TipOverflow != overflow) {
+            inst.Root.ToolTip = BuildBarToolTip(lightBar, overflow);
+            inst.TipView = lastView;
+            inst.TipLight = lightBar;
+            inst.TipOverflow = overflow;
+        }
 
-        inst.Panel = panel;
         inst.HoverOverlay = hoverLayer;
         AnimateBarChrome(inst, true);
         inst.Root.Children.Clear();

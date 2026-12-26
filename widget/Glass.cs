@@ -25,7 +25,7 @@ partial class Widget {
     void PlaceGlass() {
         if (!blurred) return;
         // 钉住穿透时关闭独立模糊层，只保留半透明底图：底层按钮保持清晰，不被亚克力模糊抹掉。
-        if (!IsVisible || layer.Size.X < 1 || passMenu.Checked) {
+        if (!IsVisible || layer.Size.X < 1 || clickThrough) {
             if (backdrop.IsVisible) backdrop.Hide();
             return;
         }
@@ -110,7 +110,7 @@ partial class Widget {
         int w = (int)Math.Round(surface.ActualWidth * scale);
         int h = (int)Math.Round(surface.ActualHeight * scale);
         if (w < 2 || h < 2) return;
-        bool pinned = passMenu.Checked;
+        bool pinned = clickThrough;
         var old = glass.ImageSource as BitmapSource;
         if (old != null && old.PixelWidth == w && old.PixelHeight == h &&
             lastRadius == radius && lastScale == scale && lastPinned == pinned) return;
@@ -129,7 +129,7 @@ partial class Widget {
         // 温润深曜石玻璃基底：略带极轻冷蓝调，在纯白窗口上压得住底色、在深色壁纸上通透不发闷。
         const double bodyR = 11, bodyG = 14, bodyB = 22;
         // 即使背后是纯白窗口，玻璃仍保持深烟熏通透质感，保证所有小号倒计时与低额度数字清晰锐利。
-        bool pinned = passMenu.Checked;
+        bool pinned = clickThrough;
         bool liveBlur = blurred && !pinned;
         double topAlpha = pinned ? 142 : liveBlur ? 152 : 192;
         double bottomAlpha = pinned ? 168 : liveBlur ? 182 : 218;

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
@@ -46,7 +47,8 @@ partial class Widget : Window {
     }
     public class Settings {
         public double opacity { get; set; }
-        public string[] hidden { get; set; }
+        public List<string> hidden { get; set; }
+        public Settings() { opacity = 1; hidden = new List<string>(); }
     }
     static readonly string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
     static readonly string state = Path.Combine(Environment.GetEnvironmentVariable("XDG_STATE_HOME")
@@ -56,6 +58,7 @@ partial class Widget : Window {
         UseProxy = false, AllowAutoRedirect = false
     }) { Timeout = TimeSpan.FromSeconds(3) };
     readonly StackPanel rows = new StackPanel();
+    readonly ScrollViewer accountScroller;
     readonly TextBlock status = Label("正在读取…", 11, "#E8EEF8");
     readonly System.Windows.Shapes.Ellipse statusDot = new System.Windows.Shapes.Ellipse {
         Width = 6, Height = 6, Margin = new Thickness(0, 0, 5, 0),
@@ -63,6 +66,10 @@ partial class Widget : Window {
     };
     readonly Forms.NotifyIcon tray = new Forms.NotifyIcon();
     Account[] cache = new Account[0];
+    Account[] availableAccounts = new Account[0];
+    readonly string settingsFile = Path.Combine(state, "settings.json");
+    Settings settings = new Settings();
+    readonly DispatcherTimer saveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
     bool busy;
     string lastView;
 
@@ -96,11 +103,7 @@ partial class Widget : Window {
     }
 
     void Reveal() {
-        bool wasPopover = barPopover;
-        barPopover = false;
-        popoverOwner = null;
-        UpdateCardAction();
-        if (taskbarMenu.Checked) SetTaskbar(false);
+        if (embedded) SetTaskbar(false);
         // 右键隐藏、穿透或屏幕工作区变化后，双击仍应得到可见、可交互的窗口。
         CancelSlide();
         BeginAnimation(OpacityProperty, null);
@@ -108,9 +111,8 @@ partial class Widget : Window {
         Show();
         WindowState = WindowState.Normal;
         Topmost = true;
-        if (passMenu.Checked) TogglePass();
-        if (!wasPopover) AlignEdge();
-        else AlignEdge();
+        if (clickThrough) TogglePass();
+        AlignEdge();
         PlaceGlass();
         Activate();
     }
@@ -181,7 +183,7 @@ partial class Widget : Window {
             bar.Child = new Border {
                 Width = height, Height = height,
                 CornerRadius = new CornerRadius(height / 2),
-                Background = Ink(Critical),
+                Background = Ink(color),
                 HorizontalAlignment = HorizontalAlignment.Left
             };
         }
@@ -240,12 +242,12 @@ partial class Widget : Window {
         var head = Line(Line(title, statusRow), actionHost);
         head.Margin = new Thickness(3, 0, 1, 6);
         panel.Children.Add(head);
-        var scroller = new ScrollViewer {
+        accountScroller = new ScrollViewer {
             Content = rows, MaxHeight = area.Height * .72,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto
         };
-        scroller.Resources.Add(typeof(System.Windows.Controls.Primitives.ScrollBar), SlimScrollBarStyle());
-        panel.Children.Add(scroller);
+        accountScroller.Resources.Add(typeof(System.Windows.Controls.Primitives.ScrollBar), SlimScrollBarStyle());
+        panel.Children.Add(accountScroller);
         panel.LayoutTransform = uiScaleTransform;
         // 外框超椭圆半径 30 + 内边距 15 + 嵌套子卡圆角 14，达成同心圆角几何比例。
         card = Surface(panel, 30, new Thickness(15, 15, 15, 15));
@@ -255,23 +257,13 @@ partial class Widget : Window {
         var trayIcon = System.Drawing.Icon.ExtractAssociatedIcon(Forms.Application.ExecutablePath);
         tray.Icon = trayIcon;
         tray.Text = Title;
-        tray.ContextMenu = new Forms.ContextMenu();
-        var visibilityMenu = tray.ContextMenu.MenuItems.Add("显示 / 隐藏", (s,e) => ToggleVisibility());
-        tray.ContextMenu.Popup += (s,e) => visibilityMenu.Text = taskbarMenu.Checked
-            ? (barHidden ? "显示任务栏额度条" : "隐藏任务栏额度条") : (IsVisible ? "隐藏悬浮窗" : "显示悬浮窗");
-        tray.ContextMenu.MenuItems.Add(taskbarMenu);
-        tray.ContextMenu.MenuItems.Add(allScreensMenu);
-        tray.ContextMenu.MenuItems.Add(barStyleMenu);
-        tray.ContextMenu.MenuItems.Add(topMenu);
-        topMenu.Click += (s,e) => { Topmost = !Topmost; PlaceGlass(); };
-        tray.ContextMenu.MenuItems.Add("退出悬浮窗", (s,e) => Close());
-        tray.ContextMenu.MenuItems.Add(1, passMenu);
-        tray.ContextMenu.MenuItems.Add(2, peekMenu);
-        tray.ContextMenu.MenuItems.Add(3, dockStyleMenu);
-        tray.ContextMenu.MenuItems.Add(4, ringMenu);
-        tray.ContextMenu.MenuItems.Add(5, BuildScaleTrayMenu());
+        LoadSettings();
+        saveTimer.Tick += (s,e) => SaveSettings();
+        tray.MouseUp += (s,e) => {
+            if (e.Button == Forms.MouseButtons.Right) OpenWidgetMenu(null, true);
+        };
         tray.Visible = true;
-        MouseRightButtonUp += OpenWidgetMenu;
+        MouseRightButtonUp += (s,e) => { e.Handled = true; OpenWidgetMenu(null, false); };
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
         // 服务模式绑定启动者进程。即使宿主异常终止，也不会留下孤立窗口。
         var args = Environment.GetCommandLineArgs();
@@ -288,7 +280,12 @@ partial class Widget : Window {
             await Refresh();
         };
         Loaded += async (s,e) => { timer.Start(); await Refresh(); };
-        Closed += (s,e) => { timer.Stop(); tray.Dispose(); trayIcon.Dispose(); client.Dispose(); };
+        Closed += (s,e) => {
+            timer.Stop();
+            if (saveTimer.IsEnabled) SaveSettings();
+            if (activeMenu != null) activeMenu.Close();
+            tray.Dispose(); trayIcon.Dispose(); client.Dispose();
+        };
     }
 
     // 仅接受环回地址，禁用代理与自动重定向，避免把请求转发到外部。
@@ -311,11 +308,6 @@ partial class Widget : Window {
                 if (data == null) throw new InvalidDataException("缺少额度数据");
                 cache = data.Where(HasQuota).ToArray();
             } catch (Exception) { message = "离线 · 等待重试"; }
-            var settings = new Settings();
-            string file = Path.Combine(state, "settings.json");
-            try {
-                if (File.Exists(file)) settings = json.Deserialize<Settings>(File.ReadAllText(file)) ?? settings;
-            } catch (Exception) { message = "设置读取失败"; }
             // 读取 Magpie 自己的托盘额度页设置，让账户集合与顺序和托盘保持一致；读取失败时保持网关原顺序。
             var panel = new MagpieSettings();
             string panelFile = Path.Combine(home, ".config", "magpie", "settings.json");
@@ -324,29 +316,34 @@ partial class Widget : Window {
             } catch (Exception) { }
             // 按住图钉、正在拖动或吸附滑行时保留当前控件，避免刷新打断本次手势。
             if (dragging || pressing || sliding || IsMouseCaptured || cardPin.IsPressed || previewPin.IsPressed || AnyBarDragging()) return;
-            SetTint(settings.opacity >= .4 && settings.opacity <= 1 ? settings.opacity : 1);
             var hiddenProviders = panel.panelUsageHidden ?? new string[0];
             var order = panel.usageOrder ?? new string[0];
-            var accounts = cache
-                .Where(a => settings.hidden == null || !settings.hidden.Contains(a.pin))
+            availableAccounts = cache
                 .Where(a => !hiddenProviders.Contains(a.provider))
                 .Where(a => Windows(a).Length > 0 || !ZeroBalance(a.balance))
                 .OrderBy(a => OrderRank(a, order))
                 .ToArray();
-            // 网关通常在多轮轮询内返回相同数据。只在可见数据、状态或倒计时变化时重排。
-            string view = message + json.Serialize(accounts) + DateTime.Now.ToString("yyyyMMddHHmm") +
-                String.Join("|",accounts.SelectMany(a => Windows(a).Select(w => Reset(w.resetsAt))));
-            if (lastView == view) return;
-            lastView = view;
-            status.Text = message;
-            statusDot.Fill = Ink(message.StartsWith("离线") ? Warning : Healthy);
-            visible = accounts;
-            RenderBars();
-            rows.Children.Clear();
-            foreach (var a in visible) RenderAccount(a);
-            if (rows.Children.Count == 0) rows.Children.Add(Label("暂无可显示的额度窗口", 13, "#D9FFFFFF"));
-            UpdateView();
+            ApplyAccounts(message);
         } finally { busy = false; }
+    }
+
+    void ApplyAccounts(string message) {
+        // 菜单和轮询共享同一份账号快照。隐藏的账号仍保留在选择菜单中。
+        var accounts = settings.hidden.Count == 0 ? availableAccounts :
+            availableAccounts.Where(a => !settings.hidden.Contains(a.pin)).ToArray();
+        string view = message + availableAccounts.Length + json.Serialize(accounts) + DateTime.Now.ToString("yyyyMMddHHmm") +
+            String.Join("|", accounts.SelectMany(a => Windows(a).Select(w => Reset(w.resetsAt))));
+        if (lastView == view) return;
+        lastView = view;
+        status.Text = message;
+        statusDot.Fill = Ink(message == "缓存读数" ? Healthy : Warning);
+        visible = accounts;
+        RenderBars();
+        rows.Children.Clear();
+        foreach (var a in visible) RenderAccount(a);
+        if (rows.Children.Count == 0) rows.Children.Add(Label(availableAccounts.Length > 0
+            ? "已隐藏全部账号，右键可重新选择" : "暂无可显示的额度窗口", 13, "#D9FFFFFF"));
+        UpdateView();
     }
 
     static Brush GlassPodRim() {
@@ -370,13 +367,13 @@ partial class Widget : Window {
     void RenderAccount(Account a) {
         DateTimeOffset read;
         bool known = DateTimeOffset.TryParse(a.readAt, out read);
-        bool stale = !known || DateTimeOffset.Now - read > TimeSpan.FromMinutes(30);
+        bool stale = IsStaleAccount(a);
         string stamp = known ? read.LocalDateTime.ToString(read.LocalDateTime.Date == DateTime.Today ? "HH:mm" : "MM-dd HH:mm") : "时间未知";
 
-        var nameRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var nameRow = new DockPanel { HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center };
         var titleText = Label(a.name ?? a.provider, 13.5, "#FFFFFF");
+        titleText.ToolTip = titleText.Text;
         titleText.FontWeight = FontWeights.SemiBold;
-        nameRow.Children.Add(titleText);
         string suffix = a.pin != null && a.pin.Length >= 4 ? a.pin.Substring(a.pin.Length - 4) : "";
         if (suffix.Length > 0) {
             var tag = new Border {
@@ -387,8 +384,10 @@ partial class Widget : Window {
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = Label(suffix, 10, "#E4EBF6")
             };
+            DockPanel.SetDock(tag, Dock.Right);
             nameRow.Children.Add(tag);
         }
+        nameRow.Children.Add(titleText);
 
         var group = new StackPanel();
         var stampLabel = Label((stale ? "旧读数 · " : "") + stamp, 10.8, stale ? "#FFD166" : "#DEE6F2");
@@ -410,7 +409,6 @@ partial class Widget : Window {
             System.Windows.Documents.Typography.SetNumeralAlignment(reset, FontNumeralAlignment.Tabular);
             DockPanel.SetDock(reset, Dock.Right);
             line.Children.Add(reset);
-            bool low = color == Critical || color == Warning;
             var value = Label(Percent(w), 13.5, TextTone(color));
             value.FontWeight = FontWeights.Bold;
             value.TextAlignment = TextAlignment.Right;

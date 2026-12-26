@@ -79,15 +79,17 @@
   magpie plugin add ./magpie-quota-widget
   ```
 - **Run standalone**: Double-click [`widget/bin/QuotaWidget.exe`](widget/bin/QuotaWidget.exe) (Windows 10/11, no Node.js required).
-- **Local settings service**: Run `npm start` and open `http://127.0.0.1:3511/` to configure opacity and visible accounts (do not run alongside the Magpie plugin host).
+- **Display settings**: Right-click the tray cat, taskbar widget, or desktop widget. Choose accounts under 显示账号 and drag 背景浓度 to adjust the background. Changes apply immediately and save automatically. Existing settings carry over.
 
 ## ⌨️ Controls
 
 | Action | Gesture / Shortcut |
 | :--- | :--- |
 | **Dock / Multi-Monitor** | Drag near screen edges to snap; swipe fast across monitors, or approach the shared border slowly to snap; drop onto any taskbar to embed |
-| **Taskbar Mode** | Click to open popover card; drag left/right to reposition or switch screens; drag up to detach; scroll wheel to page `+N` overflow |
+| **Taskbar Mode** | Starts to the left of centered icons. Drag horizontally to reposition or switch screens, click for details, press `Esc` to dismiss, or drag up to detach |
+| **Crowded taskbar** | Stays on the same side. Scroll to switch accounts. Narrow slots show the current account’s lowest remaining percentage or balance. If space runs out, the widget waits in the tray and returns automatically |
 | **Switch Style** | Right-click the widget or tray icon to switch between Linear Bar and Ring styles or toggle multi-screen sync |
+| **Accounts and background** | Recheck hidden accounts in the menu. Background opacity ranges from `40%` to `100%` and affects the desktop widget and detail card only |
 | **Resize** | Use `− / 100% / +` in the right-click menu, or `Ctrl + Scroll` / `Ctrl + +/-/0` (`75%–135%`) |
 | **Pin & Click-Through** | Click the pin icon (or press `P`) to toggle click-through; toggle hover-fade in the tray or right-click menu |
 

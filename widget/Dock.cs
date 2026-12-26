@@ -29,18 +29,13 @@ partial class Widget {
         public double y { get; set; }
     }
     readonly string positionFile = System.IO.Path.Combine(state, "position.json");
-    readonly Forms.MenuItem passMenu = new Forms.MenuItem("钉住置顶并穿透");
-    readonly Forms.MenuItem peekMenu = new Forms.MenuItem("钉住时鼠标靠近渐隐") { Checked = true };
-    readonly Forms.MenuItem dockStyleMenu = new Forms.MenuItem("贴边使用直线进度条") { Checked = true };
-    readonly Forms.MenuItem topMenu = new Forms.MenuItem("切换置顶");
+    bool clickThrough, lowestOnly;
+    bool fadeOnHover = true;
     Button cardPin, previewPin;
     Window pinTarget;
-    readonly Forms.MenuItem ringMenu = new Forms.MenuItem("侧边仅显示最低额度");
     bool dockLinear = true;
     double uiScale = 1.0;
     readonly ScaleTransform uiScaleTransform = new ScaleTransform(1, 1);
-    Forms.MenuItem[] scaleTrayItems = new Forms.MenuItem[0];
-    static readonly double[] ScalePresets = { 0.80, 0.90, 1.00, 1.15, 1.30 };
     Border card;
     Account[] visible = new Account[0];
     string edge = "";
@@ -70,7 +65,7 @@ partial class Widget {
     // 缓动动画的起止位置与起始渲染时间。
     double slideFromL, slideFromT, slideToL, slideToT;
     TimeSpan slideStart = TimeSpan.MinValue;
-    // 设置页给出的背景浓度；拖拽时会再乘上一个轻微提亮系数，制造被拿起的通透感。
+    // 拖拽时暂时降低背景浓度，文字亮度保持不变。
     double tint = 1;
 
     [StructLayout(LayoutKind.Sequential)] struct CursorPoint { public int X; public int Y; }
@@ -104,12 +99,11 @@ partial class Widget {
                         ? new System.Collections.Generic.Dictionary<string, double>(p.taskbarSlots)
                         : new System.Collections.Generic.Dictionary<string, double>();
                     barPreference = p.taskbarX;
-                    ringMenu.Checked = p.ring;
+                    lowestOnly = p.ring;
                     dockLinear = p.dockStyle != "ring";
-                    dockStyleMenu.Checked = dockLinear;
                     uiScale = p.scale.HasValue ? Clamp(Math.Round(p.scale.Value, 2), 0.75, 1.35) : 1.0;
                     uiScaleTransform.ScaleX = uiScaleTransform.ScaleY = uiScale;
-                    peekMenu.Checked = p.peekFade ?? true;
+                    fadeOnHover = p.peekFade ?? true;
                     Left = p.x;
                     Top = p.y;
                 }
@@ -117,7 +111,7 @@ partial class Widget {
         } catch (Exception) { status.Text = "位置读取失败"; }
         InitTaskbar(restoreBar);
         Deactivated += (s,e) => {
-            if (barPopover && !dragging) ClosePopover();
+            if (barPopover && !dragging && activeMenu == null) ClosePopover();
         };
         LocationChanged += (s,e) => SyncPin();
         IsVisibleChanged += (s,e) => {
@@ -139,22 +133,10 @@ partial class Widget {
                 snapHint = null;
             }
         };
-        // 托盘、快捷键和图钉共用同一开关，避免状态不一致。
-        passMenu.Click += (s,e) => TogglePass();
-        peekMenu.Click += (s,e) => {
-            peekMenu.Checked = !peekMenu.Checked;
-            SyncPeek();
-            SavePosition(Left, Top);
-        };
-        dockStyleMenu.Click += (s,e) => SetDockStyle(!dockLinear);
-        ringMenu.Click += (s,e) => {
-            ringMenu.Checked = !ringMenu.Checked;
-            DockAt(edge);
-        };
         // 用隧道事件在 ScrollViewer 等控件消费左键前接管拖动，卡片正文区域也能直接拖；
         // 图钉、滚动条等交互控件仍交给它们自己处理。
         PreviewMouseLeftButtonDown += (s,e) => {
-            if (passMenu.Checked || e.LeftButton != MouseButtonState.Pressed || pressing || dragging) return;
+            if (clickThrough || e.LeftButton != MouseButtonState.Pressed || pressing || dragging) return;
             if (InsideInteractive(e.OriginalSource as DependencyObject)) return;
             // 先遵循系统拖动阈值。轻点只展开，不让微小抖动导致位置偏移。
             CancelSlide();
@@ -170,7 +152,7 @@ partial class Widget {
             dragSpeed = 0;
             pressLeft = Left;
             pressTop = Top;
-            CaptureMouse();
+            if (!CaptureMouse()) pressing = false;
         };
         MouseMove += (s,e) => {
             if (!pressing && !dragging) return;
@@ -192,7 +174,7 @@ partial class Widget {
             if (pressing && !dragging) {
                 pressing = false;
                 if (IsMouseCaptured) ReleaseMouseCapture();
-                if (edge != "") DockAt("");
+                if (!barPopover && edge != "") DockAt("");
             } else if (dragging) FinishDrag();
         };
         // 捕获被系统或别的窗口抢走时，也要把窗口稳稳落回最近的边缘或当前位置。
@@ -201,13 +183,13 @@ partial class Widget {
         };
         // Ctrl + 滚轮实时无级缩放悬浮窗与贴边条（75% ~ 135%），缩放后自动贴合边缘并持久化。
         PreviewMouseWheel += (s,e) => {
-            if ((Keyboard.Modifiers & ModifierKeys.Control) == 0 || passMenu.Checked || pressing || dragging) return;
+            if ((Keyboard.Modifiers & ModifierKeys.Control) == 0 || clickThrough || pressing || dragging) return;
             SetUiScale(uiScale + (e.Delta > 0 ? 0.05 : -0.05));
             e.Handled = true;
         };
         // 获取焦点后可用方向键精确选择边缘，Ctrl + / - / 0 调整尺寸。
         PreviewKeyDown += (s,e) => {
-            if (e.IsRepeat || (passMenu.Checked && e.Key != Key.P) || pressing || dragging) return;
+            if (e.IsRepeat || (clickThrough && e.Key != Key.P) || pressing || dragging) return;
             if ((Keyboard.Modifiers & ModifierKeys.Control) != 0) {
                 if (e.Key == Key.OemPlus || e.Key == Key.Add) { SetUiScale(uiScale + 0.05); e.Handled = true; return; }
                 if (e.Key == Key.OemMinus || e.Key == Key.Subtract) { SetUiScale(uiScale - 0.05); e.Handled = true; return; }
@@ -469,32 +451,12 @@ partial class Widget {
         return new Thickness(Math.Round(t.Left * s), Math.Round(t.Top * s), Math.Round(t.Right * s), Math.Round(t.Bottom * s));
     }
 
-    Forms.MenuItem BuildScaleTrayMenu() {
-        var root = new Forms.MenuItem("悬浮窗尺寸");
-        var list = new System.Collections.Generic.List<Forms.MenuItem>();
-        foreach (double preset in ScalePresets) {
-            double v = preset;
-            string label = (int)Math.Round(v * 100) + "%" + (Math.Abs(v - 1.0) < 0.001 ? "（默认）" : "");
-            var mi = new Forms.MenuItem(label, (s, e) => SetUiScale(v)) { Checked = Math.Abs(uiScale - v) < 0.025 };
-            list.Add(mi);
-            root.MenuItems.Add(mi);
-        }
-        scaleTrayItems = list.ToArray();
-        return root;
-    }
-
-    void SyncScaleTrayChecks() {
-        for (int i = 0; i < scaleTrayItems.Length && i < ScalePresets.Length; i++) {
-            scaleTrayItems[i].Checked = Math.Abs(uiScale - ScalePresets[i]) < 0.025;
-        }
-    }
-
     void SetUiScale(double next) {
         double clamped = Math.Round(Clamp(next, 0.75, 1.35), 2);
         if (Math.Abs(clamped - uiScale) < 0.001) return;
+        FinishSlide();
         uiScale = clamped;
         uiScaleTransform.ScaleX = uiScaleTransform.ScaleY = uiScale;
-        SyncScaleTrayChecks();
         hintKey = "";
         UpdateView();
         SavePosition(Left, Top);
@@ -514,17 +476,16 @@ partial class Widget {
 
     void SetDockStyle(bool linear) {
         dockLinear = linear;
-        dockStyleMenu.Checked = linear;
-        if (ringMenu.Checked) ringMenu.Checked = false;
+        lowestOnly = false;
         hintKey = "";
-        if (edge != "" && !taskbarMenu.Checked) DockAt(edge);
+        if (edge != "" && !embedded) DockAt(edge);
         else SavePosition(Left, Top);
     }
 
     // 计算贴到某条边后的实际尺寸，保证落点轮廓与松手后的悬浮窗完全重合。
     void DockMetrics(string next, Rect area, out double w, out double h, out double radius, out bool ring) {
         bool side = next == "Left" || next == "Right";
-        ring = side && ringMenu.Checked;
+        ring = side && lowestOnly;
         if (ring) { w = Math.Round(114 * uiScale); h = Math.Round(114 * uiScale); radius = 0; return; }
         radius = ((dockLinear && side) ? 18 : 22) * uiScale;
         var preview = Strip(next);
@@ -538,7 +499,7 @@ partial class Widget {
     void ShowSnapHint(string target, double left, double top, Rect area, IntPtr monitor) {
         if (target == "") { HideSnapHint(false); return; }
         EnsureSnapHint();
-        string key = target + "|" + ringMenu.Checked + "|" + dockLinear + "|" + uiScale + "|" + visible.Length + "|" + status.Text + "|" + monitor + "|" + area;
+        string key = target + "|" + lowestOnly + "|" + dockLinear + "|" + uiScale + "|" + visible.Length + "|" + status.Text + "|" + monitor + "|" + area;
         if (key != hintKey) {
             hintKey = key;
             DockMetrics(target, area, out hintW, out hintH, out hintRadius, out hintRing);
@@ -650,7 +611,6 @@ partial class Widget {
         SetPosition(slideToL, slideToT);
     }
 
-    // 设置页的背景浓度乘以拖拽时的轻微提亮，只影响底图，不影响文字亮度。
     void ApplyTint() {
         glass.Opacity = tint * (dragging ? .86 : 1);
     }
@@ -694,7 +654,7 @@ partial class Widget {
     }
 
     void PaintPin(Button button) {
-        bool pinned = passMenu.Checked;
+        bool pinned = clickThrough;
         string hint = pinned ? "取消钉住，恢复拖动" : "钉住置顶，图钉以外的区域可穿透";
         button.ToolTip = hint;
         System.Windows.Automation.AutomationProperties.SetName(button,hint);
@@ -736,7 +696,7 @@ partial class Widget {
     }
 
     void SyncPeek() {
-        bool wantHook = passMenu.Checked && IsVisible && (peekMenu.Checked || peekStrength > 0.002);
+        bool wantHook = clickThrough && IsVisible && (fadeOnHover || peekStrength > 0.002);
         if (wantHook && !peekHooked) {
             EnsurePeekBrush();
             peekHooked = true;
@@ -761,7 +721,7 @@ partial class Widget {
 
     void PeekFrame(object sender, EventArgs e) {
         var surface = Content as Border;
-        if (!passMenu.Checked || !IsVisible || surface == null || PresentationSource.FromVisual(surface) == null) {
+        if (!clickThrough || !IsVisible || surface == null || PresentationSource.FromVisual(surface) == null) {
             StopPeek();
             return;
         }
@@ -775,7 +735,7 @@ partial class Widget {
         CursorPoint cursor;
         bool active = false;
         Point targetPos = peekPos;
-        if (peekMenu.Checked && GetCursorPos(out cursor)) {
+        if (fadeOnHover && GetCursorPos(out cursor)) {
             targetPos = surface.PointFromScreen(new Point(cursor.X, cursor.Y));
             // 计算指针到卡片矩形边界的距离，越靠近渐隐越自然，远离则丝滑回显。
             double dx = targetPos.X < 0 ? -targetPos.X : (targetPos.X > surface.ActualWidth ? targetPos.X - surface.ActualWidth : 0);
@@ -805,7 +765,7 @@ partial class Widget {
             peekStrength = 0;
             peekHasPos = false;
             if (surface.OpacityMask != null) surface.OpacityMask = null;
-            if (!peekMenu.Checked) StopPeek();
+            if (!fadeOnHover) StopPeek();
             return;
         }
 
@@ -822,7 +782,7 @@ partial class Widget {
     // 图钉使用独立的从属窗口，不受局部透明蒙版影响。
     void SyncPin() {
         var anchor = edge == "" ? cardPin : previewPin;
-        if (!passMenu.Checked || !IsVisible || anchor == null || !anchor.IsVisible ||
+        if (!clickThrough || !IsVisible || anchor == null || !anchor.IsVisible ||
             anchor.ActualWidth == 0 || PresentationSource.FromVisual(anchor) == null) {
             if (pinTarget != null && pinTarget.IsVisible) pinTarget.Hide();
             return;
@@ -849,15 +809,14 @@ partial class Widget {
         var hwnd = new WindowInteropHelper(this).Handle;
         SetWindowLong(hwnd, style, GetWindowLong(hwnd, style) ^ transparent);
         bool pinned = (GetWindowLong(hwnd, style) & transparent) != 0;
-        if (pinned == passMenu.Checked) {
+        if (pinned == clickThrough) {
             tray.ShowBalloonTip(2500, "额度悬浮窗", "鼠标穿透切换失败，请重新启动悬浮窗", Forms.ToolTipIcon.Warning);
             return;
         }
-        passMenu.Checked = pinned;
+        clickThrough = pinned;
         // 钉住期间维持置顶，避免窗口穿透后又被其他应用遮挡。
         if (pinned) Topmost = true;
         PlaceGlass();
-        topMenu.Enabled = !pinned;
         PaintPin(cardPin);
         UpdateView();
     }
@@ -891,13 +850,14 @@ partial class Widget {
         try {
             Directory.CreateDirectory(state);
             File.WriteAllText(positionFile, json.Serialize(new Position {
-                edge = edge, ring = ringMenu.Checked, dockStyle = dockLinear ? "bar" : "ring",
-                scale = Math.Round(uiScale, 2), peekFade = peekMenu.Checked,
-                taskbar = taskbarMenu.Checked, taskbarX = barPreference,
+                edge = edge, ring = lowestOnly, dockStyle = dockLinear ? "bar" : "ring",
+                scale = Math.Round(uiScale, 2), peekFade = fadeOnHover,
+                taskbar = embedded, taskbarX = barPreference,
                 taskbarAll = taskbarAllScreens, taskbarStyle = taskbarLinear ? "bar" : "ring",
                 taskbarScreen = taskbarScreen,
                 taskbarSlots = barSlotsPref.Count > 0 ? barSlotsPref : null,
-                x = toL, y = toT
+                x = hasSavedDesktopPos ? savedDesktopLeft : toL,
+                y = hasSavedDesktopPos ? savedDesktopTop : toT
             }));
         } catch (Exception) { tray.ShowBalloonTip(2500, "额度悬浮窗", "位置保存失败，请检查状态目录权限", Forms.ToolTipIcon.Warning); }
     }
@@ -911,12 +871,14 @@ partial class Widget {
     void UpdateView() {
         if (dragging) return;
         bool side = !barPopover && (edge == "Left" || edge == "Right");
-        bool ring = side && ringMenu.Checked;
+        bool ring = side && lowestOnly;
         string mode = barPopover ? "任务栏详情" : edge == "" ? "卡片" : ring ? "圆环" : side ? "竖条" : "横条";
         Title = "Magpie 额度悬浮窗 · " + mode + " · " + visible.Length + " 组 · " + status.Text
-            + (passMenu.Checked ? " · 穿透" : "");
+            + (clickThrough ? " · 穿透" : "");
         double radius = ((barPopover || edge == "") ? 30 : ring ? 0 : (dockLinear && side) ? 18 : 22) * uiScale;
         if (barPopover || edge == "") {
+            var work = WorkArea(barPopover ? MonitorFromWindow(popoverOwner.ParentHwnd, 2) : MonitorForWindow());
+            accountScroller.MaxHeight = Math.Max(0, Math.Min(work.Height * .72, (work.Height - 24) / uiScale - 66));
             Width = Math.Round(CardWidth * uiScale);
             card.Padding = ScaleThickness(new Thickness(15, 15, 15, 15), uiScale);
             Content = card;
@@ -961,9 +923,7 @@ partial class Widget {
         return color == Critical ? "#FF9B96" : color == Warning ? "#FFD37A" : color == Healthy ? "#FFFFFF" : "#E8EEF8";
     }
     string Tone(Account a, Period w) {
-        DateTimeOffset read;
-        if (status.Text != "缓存读数" || !DateTimeOffset.TryParse(a.readAt, out read)
-            || DateTimeOffset.Now - read > TimeSpan.FromMinutes(30) || !w.LeftPercent.HasValue) return "#C8D2E2";
+        if (IsStaleAccount(a) || !w.LeftPercent.HasValue) return "#C8D2E2";
         // 以原始剩余值判定，10% 属于红色，30% 恢复翡翠绿健康色。
         return QuotaColor(w, Healthy);
     }
@@ -1112,7 +1072,7 @@ partial class Widget {
             track.Child = new Border {
                 Width = thick, Height = thick,
                 CornerRadius = new CornerRadius(thick / 2),
-                Background = Ink(Critical),
+                Background = Ink(color),
                 HorizontalAlignment = vertical ? HorizontalAlignment.Center : HorizontalAlignment.Left,
                 VerticalAlignment = vertical ? VerticalAlignment.Bottom : VerticalAlignment.Center
             };
@@ -1196,7 +1156,7 @@ partial class Widget {
             topBar.Children.Add(pin);
             var dot = new Ellipse {
                 Width = 5, Height = 5,
-                Fill = Ink(status.Text.StartsWith("离线") ? Warning : Healthy),
+                Fill = Ink(status.Text == "缓存读数" ? Healthy : Warning),
                 VerticalAlignment = VerticalAlignment.Center,
                 HorizontalAlignment = rightEdge ? HorizontalAlignment.Right : HorizontalAlignment.Left,
                 Margin = rightEdge ? new Thickness(0, 0, 5, 0) : new Thickness(5, 0, 0, 0)

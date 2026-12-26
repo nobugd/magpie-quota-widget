@@ -1,14 +1,17 @@
 {
   "name": "magpie-quota-widget",
-  "version": "0.2.0",
-  "description": "A glassy always-on-top quota widget for Magpie on Windows, with click-through pin mode, multi-monitor snapping and a local settings page.",
+  "version": "0.3.0",
+  "description": "A glassy always-on-top quota widget for Magpie on Windows, with click-through pin mode, multi-monitor snapping and native tray controls.",
   "type": "module",
   "main": "./index.mjs",
   "files": [
     "index.mjs",
-    "server",
-    "page",
-    "widget",
+    "widget/bin/QuotaWidget.exe",
+    "widget/*.cs",
+    "widget/*.xaml",
+    "widget/build.ps1",
+    "widget/widget.manifest",
+    "widget/kitten.ico",
     "README.md",
     "README.en.md",
     "LICENSE"
@@ -18,7 +21,7 @@
   ],
   "scripts": {
     "build": "powershell.exe -NoProfile -File widget/build.ps1",
-    "start": "node server/main.mjs"
+    "start": "widget\\bin\\QuotaWidget.exe"
   },
   "keywords": [
     "magpie",
@@ -39,15 +42,6 @@
     "url": "https://github.com/nobugd/magpie-quota-widget/issues"
   },
   "magpie": {
-    "options": { "port": 3511 },
-    "page": {
-      "title": "Quota Widget",
-      "titles": { "zh": "额度悬浮窗" },
-      "file": "page/index.html",
-      "icon": "page/icon.svg",
-      "keepAlive": true,
-      "service": { "port": 3511, "option": "port" }
-    },
     "permissions": []
   }
 }
