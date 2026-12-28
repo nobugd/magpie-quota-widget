@@ -24,7 +24,7 @@
 - **Native Taskbar Embedding**: Fits cleanly into Windows 11 taskbar gaps, follows light/dark system theme, supports Linear Bar & Concentric Ring styles, hover HUD, click popover, and multi-monitor switching.
 - **Four-Edge Docking & Scaling**: Card, Top/Bottom bar, Left/Right rail, and Ring modes. Switch between edge-hugging linear bars and rings, with smooth `75% – 135%` vector scaling.
 - **Click-Through Pin Mode**: One-click always-on-top pin lets clicks pass through to underlying apps, with smooth VSync hover-fade (toggleable).
-- **Clear Semantic Colors**: **Emerald** (≥30%), **Amber** (<30%), **Crimson** (≤10%), plus balance-based API accounts.
+- **Clear Semantic Colors & Reset Times**: **Emerald** (≥30%), **Amber** (<30%), **Crimson** (≤10%), plus balance-based API accounts. Each period shows its exact local reset time alongside the remaining countdown; 7-day and monthly periods include the date (with the year when it changes), while 5-hour periods show time only.
 - **Local & Zero-Dependency**: Polls only the local Magpie loopback gateway every 5s. No telemetry, no external requests, single-file ready to run.
 
 ## 🖼️ Preview

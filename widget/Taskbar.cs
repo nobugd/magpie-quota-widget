@@ -1251,8 +1251,10 @@ partial class Widget {
     ToolTip BuildBarToolTip(bool light, bool hasOverflow) {
         var bg = Ink(light ? "#F8FBFBFD" : "#F5202126");
         var rim = Ink(light ? "#20000000" : "#26FFFFFF");
-        var primary = light ? "#1D1D1F" : "#F5F5F7";
-        var secondary = light ? "#6E6E73" : "#9A9AA2";
+        var primary = light ? "#17181C" : "#F7F8FA";
+        var secondary = light ? "#50515A" : "#B9BBC5";
+        var resetDetail = light ? "#41424B" : "#D2D4DC";
+        var expiredInk = light ? "#9A5700" : "#FFD37A";
 
         var body = new StackPanel { MinWidth = 220 };
         var head = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
@@ -1283,14 +1285,27 @@ partial class Widget {
             block.Children.Add(nameLine);
 
             foreach (var w in Windows(a)) {
-                var pLine = new DockPanel { Margin = new Thickness(0, 2.5, 0, 0) };
-                var reset = Label(Reset(w.resetsAt), 10.5, secondary);
-                reset.Margin = new Thickness(12, 0, 0, 0);
-                Typography.SetNumeralAlignment(reset, FontNumeralAlignment.Tabular);
+                var pLine = new DockPanel { Margin = new Thickness(0, 3, 0, 0) };
+                DateTime resetLocal;
+                bool hasReset = TryResetTime(w.resetsAt, out resetLocal);
+                var reset = new StackPanel { Margin = new Thickness(14, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+                var resetDate = Label(ResetWide(w.name, w.resetsAt), 11.2, hasReset ? primary : secondary);
+                resetDate.TextAlignment = TextAlignment.Right;
+                resetDate.FontWeight = hasReset ? FontWeights.SemiBold : FontWeights.Normal;
+                Typography.SetNumeralAlignment(resetDate, FontNumeralAlignment.Tabular);
+                reset.Children.Add(resetDate);
+                if (hasReset) {
+                    bool resetPassed = resetLocal <= DateTime.Now;
+                    var resetIn = Label(Reset(w.resetsAt), 10.3, resetPassed ? expiredInk : resetDetail);
+                    resetIn.TextAlignment = TextAlignment.Right;
+                    resetIn.FontWeight = FontWeights.Medium;
+                    Typography.SetNumeralAlignment(resetIn, FontNumeralAlignment.Tabular);
+                    reset.Children.Add(resetIn);
+                }
                 DockPanel.SetDock(reset, Dock.Right);
                 pLine.Children.Add(reset);
 
-                var leftPart = new StackPanel { Orientation = Orientation.Horizontal };
+                var leftPart = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
                 var pName = Label(ShortName(w.name), 10.5, secondary);
                 pName.Width = 26;
                 var pVal = Label(Percent(w), 11, BarValueColor(w, light, stale));

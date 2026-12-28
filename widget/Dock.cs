@@ -942,14 +942,6 @@ partial class Widget {
         return name;
     }
 
-    // 缩略态显示本地重置时刻，跨天补上日期，避免把过期缓存误读成下一轮重置。
-    static string ResetAt(string value) {
-        DateTimeOffset time;
-        if (!DateTimeOffset.TryParse(value,out time)) return "时间未知";
-        if (time <= DateTimeOffset.Now) return "已到重置时间";
-        var local = time.LocalDateTime;
-        return local.Date == DateTime.Today ? "今天 " + local.ToString("HH:mm") : local.ToString("MM/dd HH:mm");
-    }
 
     // 精密矢量圆弧：替代 StrokeDashArray，避免满额/95% 在 12 点钟位置出现接缝捏合，
     // 0% 可绘制精致的 12 点钟提示点，不再像被填满的暗环。
@@ -1117,14 +1109,6 @@ partial class Widget {
         };
     }
 
-    // 紧凑版重置时刻：当天仅显示时刻（如 13:27），跨天显示月/日与时刻，减少视觉噪音。
-    static string CompactResetAt(string value) {
-        DateTimeOffset time;
-        if (!DateTimeOffset.TryParse(value, out time)) return "未知";
-        if (time <= DateTimeOffset.Now) return "待更新";
-        var local = time.LocalDateTime;
-        return local.Date == DateTime.Today ? local.ToString("HH:mm") : local.ToString("MM/dd HH:mm");
-    }
 
     static Brush FeatheredHDivider() {
         var g = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 0) };
@@ -1205,7 +1189,7 @@ partial class Widget {
                 foreach (var w in windows) {
                     string color = Tone(a, w);
                     var row = new DockPanel { Margin = new Thickness(0, 7, 0, 0), Background = Brushes.Transparent };
-                    row.ToolTip = DarkTip(accName + AccountSuffix(a) + " · " + ShortName(w.name) + " 剩余 " + Percent(w) + "\n" + Reset(w.resetsAt));
+                    row.ToolTip = DarkTip(accName + AccountSuffix(a) + " · " + ShortName(w.name) + " 剩余 " + Percent(w) + "\n" + ResetCombined(w.name, w.resetsAt));
                     ToolTipService.SetInitialShowDelay(row, 260);
 
                     var gauge = EdgeLinearGauge(w, color, true, 29);
@@ -1315,7 +1299,7 @@ partial class Widget {
                     barRow.Children.Add(gauge);
 
                     var cell = new StackPanel { Width = colW, Margin = m, Background = Brushes.Transparent };
-                    cell.ToolTip = DarkTip(accName + AccountSuffix(a) + " · " + ShortName(w.name) + " 剩余 " + Percent(w) + "\n" + Reset(w.resetsAt));
+                    cell.ToolTip = DarkTip(accName + AccountSuffix(a) + " · " + ShortName(w.name) + " 剩余 " + Percent(w) + "\n" + ResetCombined(w.name, w.resetsAt));
                     ToolTipService.SetInitialShowDelay(cell, 280);
 
                     // 主行：周期微标签 + 紧邻的大号粗体纯色百分比（无冗余边框，干脆利落）
@@ -1331,8 +1315,9 @@ partial class Widget {
                     cell.Children.Add(heroRow);
 
                     // 次行：安静精简的重置时刻
-                    var rText = Label(CompactResetAt(w.resetsAt), 9.4, "#C6D1E2");
+                    var rText = Label(ResetCompact(w.name, w.resetsAt), 10.0, "#D6E1F0");
                     rText.Margin = new Thickness(0, 1, 0, 0);
+                    rText.FontWeight = FontWeights.Medium;
                     System.Windows.Documents.Typography.SetNumeralAlignment(rText, FontNumeralAlignment.Tabular);
                     cell.Children.Add(rText);
                     infoRow.Children.Add(cell);
@@ -1438,11 +1423,12 @@ partial class Widget {
                 var pTag = Label(ShortName(w.name), 11, "#FFFFFF");
                 pTag.FontWeight = FontWeights.SemiBold;
                 info.Children.Add(pTag);
-                string stamp = ResetAt(w.resetsAt);
-                var rText = Label(stamp == "已到重置时间" ? "待更新" : stamp.Replace(" ","\n"), 10, "#E4EBF5");
+                string stamp = ResetCompact(w.name, w.resetsAt);
+                var rText = Label(stamp == "未知" ? stamp : stamp.Replace(" ", "\n"), 10.5, "#F1F5FB");
+                rText.FontWeight = FontWeights.Medium;
                 System.Windows.Documents.Typography.SetNumeralAlignment(rText, FontNumeralAlignment.Tabular);
                 info.Children.Add(rText);
-                cell.ToolTip = name.Text + " · " + ShortName(w.name) + " 剩余 " + Percent(w) + "\n" + Reset(w.resetsAt);
+                cell.ToolTip = name.Text + " · " + ShortName(w.name) + " 剩余 " + Percent(w) + "\n" + ResetCombined(w.name, w.resetsAt);
                 ToolTipService.SetInitialShowDelay(cell, 300);
                 cell.Children.Add(info);
                 periods.Children.Add(cell);
@@ -1522,11 +1508,12 @@ partial class Widget {
         detail.TextAlignment = TextAlignment.Center;
         text.Children.Add(detail);
         if (lowest != null) {
-            var reset = Label(ResetAt(lowest.w.resetsAt), 9.8, "#E4EBF5");
+            var reset = Label(ResetCompact(lowest.w.name, lowest.w.resetsAt), 10.2, "#F1F5FB");
+            reset.FontWeight = FontWeights.Medium;
             reset.TextAlignment = TextAlignment.Center;
             System.Windows.Documents.Typography.SetNumeralAlignment(reset, FontNumeralAlignment.Tabular);
             text.Children.Add(reset);
-            grid.ToolTip = lowest.a.name + " · " + Reset(lowest.w.resetsAt) + " · 单击展开";
+            grid.ToolTip = lowest.a.name + " · " + ResetCombined(lowest.w.name, lowest.w.resetsAt) + " · 单击展开";
         } else if (funded != null) {
             grid.ToolTip = (funded.name ?? funded.provider) + " · 余额 " + funded.balance + " · 单击展开";
         }

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
@@ -398,22 +399,38 @@ partial class Widget : Window {
             string color = Tone(a,w);
             string period = w.name == "5 hours" ? "5 小时" : w.name == "7 days" ? "7 天" : w.name == "Month" ? "月度" : w.name;
             var line = new DockPanel { Margin = new Thickness(0, 8, 0, 0), Background = Brushes.Transparent };
-            line.ToolTip = period + " · 剩余 " + Percent(w) + "\n重置时间  " + ResetAt(w.resetsAt);
+            line.ToolTip = period + " · 剩余 " + Percent(w) + "\n重置时间  " + ResetCombined(w.name, w.resetsAt);
             ToolTipService.SetInitialShowDelay(line,300);
             var label = Label(period, 11.8, "#F2F6FC");
-            label.Width = 42;
+            label.Width = 40;
             label.ToolTip = line.ToolTip;
             line.Children.Add(label);
-            var reset = Label(Reset(w.resetsAt), 11, "#E4EBF5");
-            reset.Width = 104;
-            reset.TextAlignment = TextAlignment.Right;
-            System.Windows.Documents.Typography.SetNumeralAlignment(reset, FontNumeralAlignment.Tabular);
+            DateTime resetLocal;
+            bool hasReset = TryResetTime(w.resetsAt, out resetLocal);
+            var reset = new StackPanel {
+                Width = 132, Margin = new Thickness(4, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center
+            };
+            var resetDate = Label(ResetWide(w.name, w.resetsAt), 11.2, hasReset ? "#FFFFFF" : "#D2DDEB");
+            resetDate.TextAlignment = TextAlignment.Right;
+            resetDate.FontWeight = hasReset ? FontWeights.SemiBold : FontWeights.Normal;
+            System.Windows.Documents.Typography.SetNumeralAlignment(resetDate, FontNumeralAlignment.Tabular);
+            reset.Children.Add(resetDate);
+            if (hasReset) {
+                bool resetPassed = resetLocal <= DateTime.Now;
+                var resetIn = Label(Reset(w.resetsAt), 10.4, resetPassed ? "#FFD37A" : "#DCE6F4");
+                resetIn.TextAlignment = TextAlignment.Right;
+                resetIn.Margin = new Thickness(0, 2, 0, 0);
+                resetIn.FontWeight = FontWeights.Medium;
+                System.Windows.Documents.Typography.SetNumeralAlignment(resetIn, FontNumeralAlignment.Tabular);
+                reset.Children.Add(resetIn);
+            }
+            reset.ToolTip = line.ToolTip;
             DockPanel.SetDock(reset, Dock.Right);
             line.Children.Add(reset);
             var value = Label(Percent(w), 13.5, TextTone(color));
             value.FontWeight = FontWeights.Bold;
             value.TextAlignment = TextAlignment.Right;
-            value.Width = 46;
+            value.Width = 44;
             value.Margin = new Thickness(7, 0, 0, 0);
             System.Windows.Documents.Typography.SetNumeralAlignment(value, FontNumeralAlignment.Tabular);
             DockPanel.SetDock(value, Dock.Right);
@@ -479,12 +496,46 @@ partial class Widget : Window {
         int index = Array.IndexOf(order, a.provider);
         return index < 0 ? order.Length : index;
     }
-    static string Reset(string value) {
+    // 网关时间带时区，先统一成本机时间，再同时给出绝对日期与相对倒计时。
+    static bool TryResetTime(string value, out DateTime local) {
+        local = default(DateTime);
         DateTimeOffset reset;
-        if (!DateTimeOffset.TryParse(value, out reset)) return "重置时间未知";
-        var d = reset - DateTimeOffset.Now;
+        if (String.IsNullOrWhiteSpace(value) ||
+            !DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out reset)) return false;
+        local = reset.ToLocalTime().DateTime;
+        return true;
+    }
+    static bool IsTimeOnlyReset(string period) {
+        if (String.IsNullOrWhiteSpace(period)) return false;
+        string p = period.Trim().ToLowerInvariant();
+        return p == "5h" || p.Contains("hour") || p.Contains("minute") || p.Contains("小时") || p.Contains("分钟");
+    }
+    static string ResetWide(string period, string value) {
+        DateTime local;
+        if (!TryResetTime(value, out local)) return "重置时间未知";
+        string shown = IsTimeOnlyReset(period)
+            ? local.ToString("HH:mm", CultureInfo.InvariantCulture)
+            : local.ToString(local.Year == DateTime.Now.Year ? "M月d日 HH:mm" : "yyyy年M月d日 HH:mm",
+                CultureInfo.InvariantCulture);
+        return shown + " 重置";
+    }
+    static string ResetCombined(string period, string value) {
+        DateTime local;
+        if (!TryResetTime(value, out local)) return "重置时间未知";
+        return ResetWide(period, value) + " · " + Reset(value);
+    }
+    static string ResetCompact(string period, string value) {
+        DateTime local;
+        if (!TryResetTime(value, out local)) return "未知";
+        if (local <= DateTime.Now) return "待更新";
+        return local.ToString(IsTimeOnlyReset(period) ? "HH:mm" : "M/d HH:mm", CultureInfo.InvariantCulture);
+    }
+    static string Reset(string value) {
+        DateTime local;
+        if (!TryResetTime(value, out local)) return "重置时间未知";
+        var d = local - DateTime.Now;
         if (d.TotalSeconds <= 0) return "已到重置时间";
         if (d.TotalMinutes < 1) return "即将重置";
-        return (d.Days > 0 ? d.Days + "天 " : "") + (d.Hours > 0 ? d.Hours + "时 " : "") + d.Minutes + "分后重置";
+        return (d.Days > 0 ? d.Days + "天 " : "") + (d.Hours > 0 ? d.Hours + "时 " : "") + d.Minutes + "分后";
     }
 }
