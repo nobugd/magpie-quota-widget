@@ -314,8 +314,9 @@ partial class Widget : Window {
             try {
                 if (File.Exists(panelFile)) panel = json.Deserialize<MagpieSettings>(File.ReadAllText(panelFile)) ?? panel;
             } catch (Exception) { }
-            // 按住图钉、正在拖动或吸附滑行时保留当前控件，避免刷新打断本次手势。
-            if (dragging || pressing || sliding || IsMouseCaptured || cardPin.IsPressed || previewPin.IsPressed || AnyBarDragging()) return;
+            // 淡入和拖动期间只更新缓存，下一轮刷新再重排，避免中途改变卡片高度。
+            if ((barPopover && Opacity < 1) || dragging || pressing || sliding || IsMouseCaptured ||
+                cardPin.IsPressed || previewPin.IsPressed || AnyBarDragging()) return;
             var hiddenProviders = panel.panelUsageHidden ?? new string[0];
             var order = panel.usageOrder ?? new string[0];
             availableAccounts = cache

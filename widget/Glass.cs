@@ -21,6 +21,11 @@ partial class Widget {
     Window backdrop;
     IntPtr blurHandle;
     bool blurred;
+    // 让系统合成的磨砂层和 WPF 内容共享同一条淡入曲线，避免先闪出一块空白模糊区域。
+    protected override void OnPropertyChanged(DependencyPropertyChangedEventArgs e) {
+        base.OnPropertyChanged(e);
+        if (blurred && e.Property == OpacityProperty) layer.Opacity = (float)(double)e.NewValue;
+    }
     // 背景窗口始终紧跟内容窗口，并在鼠标命中测试中完全透明，避免挡住下层应用。
     void PlaceGlass() {
         if (!blurred) return;

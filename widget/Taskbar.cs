@@ -60,8 +60,8 @@ partial class Widget {
         public HwndSource Source;
         public Grid Root;
         public Border HoverOverlay;
-        public ScaleTransform PressScale;
-        public int DownX, DownY, GrabOffset;
+        public int DownX, DownY;
+        public double DownCenter;
         public int PageOffset, VisibleCount;
         public bool Hovered, Pressing, Moving;
         public string LastRenderKey, TipView;
@@ -354,31 +354,35 @@ partial class Widget {
         barPopover = true;
         popoverOwner = inst;
         ToolTipService.SetIsEnabled(inst.Root, false);
+        // 先在不可见状态完成尺寸和定位。显示后只淡入，避免内容与独立的磨砂窗口逐帧移动。
+        BeginAnimation(OpacityProperty, null);
+        Opacity = 0;
         UpdateCardAction();
         CancelSlide();
         UpdateView();
         Topmost = true;
-        bool animate = SystemParameters.ClientAreaAnimation;
-        Opacity = animate ? 0 : 1;
+        Size measured = RenderSize;
         Show();
         UpdateLayout();
-        PositionPopover();
+        if (RenderSize != measured) PositionPopover();
         Activate();
-        if (animate) {
-            double finalTop = Top;
-            SetPosition(Left, finalTop + 10);
-            SlideTo(Left, finalTop);
-            BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(165)) {
-                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
-                FillBehavior = FillBehavior.Stop
-            });
-            Opacity = 1;
-        }
+        if (SystemParameters.ClientAreaAnimation) {
+            var fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(130)) {
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            };
+            // 首次动画时钟开始前保持透明，避免磨砂层先以全亮度闪现一帧。
+            fade.Completed += (s,e) => FinishPopoverFade();
+            BeginAnimation(OpacityProperty, fade);
+        } else Opacity = 1;
+    }
+
+    void FinishPopoverFade() {
+        Opacity = 1;
+        BeginAnimation(OpacityProperty, null);
     }
 
     void PositionPopover() {
         if (!barPopover || popoverOwner == null) return;
-        CancelSlide();
         var source = PresentationSource.FromVisual(this);
         double sx = 1, sy = 1;
         if (source != null) {
@@ -395,7 +399,6 @@ partial class Widget {
         double x = Clamp(barCenterX - cardW / 2, work.Left + 10, work.Right - cardW - 10);
         double y = Math.Max(work.Top + 10, Math.Min(work.Bottom - cardH - 10, barTopY - cardH - 10));
         SetPosition(Math.Round(x), Math.Round(y));
-        PlaceGlass();
     }
 
     void ClosePopover() {
@@ -404,15 +407,15 @@ partial class Widget {
         barPopover = false;
         popoverOwner = null;
         popoverClosedAt = DateTime.UtcNow;
-        UpdateCardAction();
-        CancelSlide();
-        BeginAnimation(OpacityProperty, null);
         if (IsVisible) Hide();
+        FinishPopoverFade();
+        UpdateCardAction();
         if (hasSavedDesktopPos) SetPosition(savedDesktopLeft, savedDesktopTop);
     }
 
     // 拖动任务栏弹出的详情卡片时，直接自然脱离任务栏回到桌面悬浮窗模式。
     void DetachFromPopover() {
+        FinishPopoverFade();
         barPopover = false;
         popoverOwner = null;
         hasSavedDesktopPos = false;
@@ -664,7 +667,7 @@ partial class Widget {
 
     static void AnimateBarChrome(BarInstance inst, bool instant = false) {
         if (inst.HoverOverlay == null) return;
-        double target = inst.Moving ? 1.0 : inst.Hovered ? 0.72 : 0.0;
+        double target = inst.Moving || inst.Pressing ? 1.0 : inst.Hovered ? 0.72 : 0.0;
         if (instant || !SystemParameters.ClientAreaAnimation) {
             inst.HoverOverlay.BeginAnimation(UIElement.OpacityProperty, null);
             inst.HoverOverlay.Opacity = target;
@@ -674,21 +677,6 @@ partial class Widget {
             EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
         };
         inst.HoverOverlay.BeginAnimation(UIElement.OpacityProperty, anim);
-    }
-
-    static void AnimateBarPress(BarInstance inst, double scale) {
-        if (inst.PressScale == null) return;
-        if (!SystemParameters.ClientAreaAnimation) {
-            inst.PressScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
-            inst.PressScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
-            inst.PressScale.ScaleX = inst.PressScale.ScaleY = scale;
-            return;
-        }
-        var anim = new DoubleAnimation(scale, TimeSpan.FromMilliseconds(95)) {
-            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
-        };
-        inst.PressScale.BeginAnimation(ScaleTransform.ScaleXProperty, anim);
-        inst.PressScale.BeginAnimation(ScaleTransform.ScaleYProperty, anim);
     }
 
     void InitBarInput(BarInstance inst) {
@@ -706,25 +694,26 @@ partial class Widget {
 
         root.MouseLeftButtonDown += (s, e) => {
             CursorPoint p;
-            if (!GetCursorPos(out p) || !root.CaptureMouse()) return;
+            if (!GetCursorPos(out p)) return;
+            // CaptureMouse 可同步触发 MouseMove。捕获完成前不允许用上一次按下的坐标拖动。
             inst.DownX = p.X;
             inst.DownY = p.Y;
-            ToolTipService.SetIsEnabled(root, false);
-            inst.GrabOffset = inst.DownX - inst.Bounds.Left - (int)(inst.Slot.X + inst.Slot.Width / 2);
+            inst.DownCenter = inst.Slot.X + inst.Slot.Width / 2;
+            if (!root.CaptureMouse()) return;
             inst.Pressing = true;
-            inst.Moving = false;
-            AnimateBarPress(inst, 0.96);
+            ToolTipService.SetIsEnabled(root, false);
+            AnimateBarChrome(inst, true);
         };
         root.MouseMove += (s, e) => {
             CursorPoint p;
-            if (s != root || !root.IsMouseCaptured || !GetCursorPos(out p)) return;
+            if ((!inst.Pressing && !inst.Moving) || !root.IsMouseCaptured ||
+                e.LeftButton != MouseButtonState.Pressed || !GetCursorPos(out p)) return;
             double scale = inst.Source.CompositionTarget != null ? inst.Source.CompositionTarget.TransformToDevice.M11 : inst.Scale;
             if (!inst.Moving) {
                 if (Math.Abs(p.X - inst.DownX) < SystemParameters.MinimumHorizontalDragDistance * scale &&
                     Math.Abs(p.Y - inst.DownY) < SystemParameters.MinimumVerticalDragDistance * scale) return;
                 inst.Moving = true;
                 inst.Pressing = false;
-                AnimateBarPress(inst, 1.0);
                 root.Cursor = Cursors.SizeWE;
                 AnimateBarChrome(inst);
             }
@@ -748,7 +737,7 @@ partial class Widget {
                 }
             }
             if (inst.Gaps != null && inst.Gaps.Length > 0) {
-                double center = p.X - inst.Bounds.Left - inst.GrabOffset;
+                double center = inst.DownCenter + (p.X - inst.DownX);
                 Rect nearest = Rect.Empty;
                 double distance = double.PositiveInfinity;
                 foreach (var gap in inst.Gaps) {
@@ -766,7 +755,6 @@ partial class Widget {
             bool wasMoving = inst.Moving;
             inst.Moving = false;
             inst.Pressing = false;
-            AnimateBarPress(inst, 1.0);
             AnimateBarChrome(inst);
             if (!wasMoving) return;
             double ratio = Clamp((inst.Slot.X + inst.Slot.Width / 2) / Math.Max(1, inst.Bounds.Right - inst.Bounds.Left), 0.02, 0.98);
@@ -776,9 +764,7 @@ partial class Widget {
         };
         root.MouseLeftButtonUp += (s, e) => {
             if (s != root || !root.IsMouseCaptured) return;
-            bool click = !inst.Moving && new Rect(root.RenderSize).Contains(e.GetPosition(root));
-            inst.Pressing = false;
-            AnimateBarPress(inst, 1.0);
+            bool click = inst.Pressing && new Rect(root.RenderSize).Contains(e.GetPosition(root));
             root.ReleaseMouseCapture();
             if (click) Dispatcher.BeginInvoke(new Action(() => OpenPopover(inst)));
         };
@@ -1450,7 +1436,6 @@ partial class Widget {
             }
         }
 
-        if (inst.PressScale == null) inst.PressScale = new ScaleTransform(1, 1);
 
         // 双层通透玻璃容器：底层常驻极淡通透玻璃与顶部天光细边，上层承载悬停/拖拽时的光学点亮效果。
         var hoverLayer = new Border {
@@ -1479,8 +1464,6 @@ partial class Widget {
             Height = height,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
-            RenderTransformOrigin = new Point(0.5, 0.5),
-            RenderTransform = inst.PressScale,
             SnapsToDevicePixels = true
         };
         bool overflow = maxOffset > 0;
