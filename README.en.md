@@ -4,8 +4,7 @@
 
 **A native-feeling Windows 11 taskbar & desktop quota monitor for [Magpie](https://usemagpie.ai)**
 
-[![English](https://img.shields.io/badge/Language-English-16A34A?style=flat-square)](README.en.md)
-[![简体中文](https://img.shields.io/badge/语言-简体中文-374151?style=flat-square)](README.md)
+[![English](https://img.shields.io/badge/Language-English-brightgreen?style=flat-square)](README.en.md) [![中文](https://img.shields.io/badge/语言-中文-blue?style=flat-square)](README.md)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4?style=flat-square&logo=windows11&logoColor=white)](#quick-start)
 [![License](https://img.shields.io/badge/License-MIT-6B7280?style=flat-square)](LICENSE)
 
